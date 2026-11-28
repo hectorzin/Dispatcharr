@@ -156,6 +156,7 @@ class EPGSourceIndex(models.Model):
 class EPGData(models.Model):
     tvg_id = models.CharField(max_length=255, null=True, blank=True, db_index=True)
     name = models.CharField(max_length=512)
+    alternative_names = models.JSONField(default=list, blank=True)
     icon_url = models.URLField(max_length=500, null=True, blank=True)
     epg_source = models.ForeignKey(
         EPGSource,

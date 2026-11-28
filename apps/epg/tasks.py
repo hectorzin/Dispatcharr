@@ -1505,24 +1505,37 @@ def parse_channels_only(source):
                     if tvg_id:
                         scanned_tvg_ids.add(tvg_id)
                         display_name = None
+                        alternative_names = []
+                        seen_display_names = set()
                         icon_url = None
                         for child in elem:
-                            if display_name is None and child.tag == 'display-name' and child.text:
-                                display_name = child.text.strip()
+                            if child.tag == 'display-name' and child.text:
+                                candidate_name = child.text.strip()
+                                if candidate_name:
+                                    candidate_name = truncate_with_warning(
+                                        candidate_name,
+                                        max_length=name_max_length,
+                                        label="EPG display name",
+                                    )
+                                    name_key = candidate_name.casefold()
+                                    if name_key in seen_display_names:
+                                        continue
+                                    seen_display_names.add(name_key)
+                                    if display_name is None:
+                                        display_name = candidate_name
+                                    else:
+                                        alternative_names.append(candidate_name)
                             elif child.tag == 'icon':
                                 raw_icon_url = child.get('src', '').strip()
-                                icon_url = validate_icon_url_fast(raw_icon_url, icon_url_max_length)
-                            if display_name and icon_url:
-                                break  # No need to continue if we have both
+                                if not icon_url:
+                                    icon_url = validate_icon_url_fast(raw_icon_url, icon_url_max_length)
 
                         if not display_name:
-                            display_name = tvg_id
-
-                        display_name = truncate_with_warning(
-                            display_name,
-                            max_length=name_max_length,
-                            label="EPG display name",
-                        )
+                            display_name = truncate_with_warning(
+                                tvg_id,
+                                max_length=name_max_length,
+                                label="EPG display name",
+                            )
 
                         # Use lazy loading approach to reduce memory usage
                         if tvg_id in existing_tvg_ids:
@@ -1537,6 +1550,7 @@ def parse_channels_only(source):
                                     epgs_to_create.append(EPGData(
                                         tvg_id=tvg_id,
                                         name=display_name,
+                                        alternative_names=alternative_names,
                                         icon_url=icon_url,
                                         epg_source=source,
                                     ))
@@ -1549,6 +1563,9 @@ def parse_channels_only(source):
                             needs_update = False
                             if epg_obj.name != display_name:
                                 epg_obj.name = display_name
+                                needs_update = True
+                            if epg_obj.alternative_names != alternative_names:
+                                epg_obj.alternative_names = alternative_names
                                 needs_update = True
                             if epg_obj.icon_url != icon_url:
                                 epg_obj.icon_url = icon_url
@@ -1565,6 +1582,7 @@ def parse_channels_only(source):
                             epgs_to_create.append(EPGData(
                                 tvg_id=tvg_id,
                                 name=display_name,
+                                alternative_names=alternative_names,
                                 icon_url=icon_url,
                                 epg_source=source,
                             ))
@@ -1588,7 +1606,7 @@ def parse_channels_only(source):
                         logger.info(f"[parse_channels_only] Bulk updating {len(epgs_to_update)} EPG entries")
                         if process:
                             logger.info(f"[parse_channels_only] Memory before bulk_update: {process.memory_info().rss / 1024 / 1024:.2f} MB")
-                        EPGData.objects.bulk_update(epgs_to_update, ["name", "icon_url"])
+                        EPGData.objects.bulk_update(epgs_to_update, ["name", "alternative_names", "icon_url"])
                         if process:
                             logger.info(f"[parse_channels_only] Memory after bulk_update: {process.memory_info().rss / 1024 / 1024:.2f} MB")
                         epgs_to_update = []
@@ -1691,7 +1709,7 @@ def parse_channels_only(source):
             logger.debug(f"[parse_channels_only] Created final batch of {len(epgs_to_create)} EPG entries")
 
         if epgs_to_update:
-            EPGData.objects.bulk_update(epgs_to_update, ["name", "icon_url"])
+            EPGData.objects.bulk_update(epgs_to_update, ["name", "alternative_names", "icon_url"])
             logger.debug(f"[parse_channels_only] Updated final batch of {len(epgs_to_update)} EPG entries")
 
         # Clean up stale EPGData: entries that existed before the scan but weren't seen, and aren't mapped to any channel.

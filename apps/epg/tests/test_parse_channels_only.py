@@ -13,7 +13,14 @@ def _channels_xml(channels):
     parts = ['<?xml version="1.0" encoding="UTF-8"?>\n', '<tv>\n']
     for tvg_id, name, icon_url in channels:
         parts.append(f'  <channel id="{tvg_id}">\n')
-        parts.append(f'    <display-name>{name}</display-name>\n')
+        if name is None:
+            names = []
+        elif isinstance(name, (list, tuple)):
+            names = name
+        else:
+            names = [name]
+        for display_name in names:
+            parts.append(f'    <display-name>{display_name}</display-name>\n')
         if icon_url:
             parts.append(f'    <icon src="{icon_url}"/>\n')
         parts.append('  </channel>\n')
@@ -38,6 +45,44 @@ class ParseChannelsOnlyPaginationTests(TestCase):
         self.xml_path = _channels_xml(channels)
         source.file_path = self.xml_path
         source.save(update_fields=['file_path'])
+
+    @patch('apps.epg.tasks.log_system_event')
+    @patch('apps.epg.tasks.send_epg_update')
+    def test_imports_and_refreshes_ordered_unique_display_names(self, _send_update, _log_event):
+        source = EPGSource.objects.create(name='Aliases', source_type='xmltv')
+        self._configure_source_file(source, [
+            ('dazmot', ['   ', ' DAZN MotoGP ', 'DAZN MOTO GP HD', 'dazn moto gp hd', '', 'DAZN MOTO'], None),
+        ])
+
+        self.assertTrue(parse_channels_only(source))
+        epg = EPGData.objects.get(epg_source=source, tvg_id='dazmot')
+        self.assertEqual(epg.name, 'DAZN MotoGP')
+        self.assertEqual(epg.alternative_names, ['DAZN MOTO GP HD', 'DAZN MOTO'])
+
+        self._configure_source_file(source, [
+            ('dazmot', ['DAZN MotoGP', 'DAZN MOTO'], None),
+        ])
+        self.assertTrue(parse_channels_only(source))
+        epg.refresh_from_db()
+        self.assertEqual(epg.alternative_names, ['DAZN MOTO'])
+        self.assertEqual(EPGData.objects.filter(epg_source=source, tvg_id='dazmot').count(), 1)
+
+    @patch('apps.epg.tasks.log_system_event')
+    @patch('apps.epg.tasks.send_epg_update')
+    def test_single_or_missing_display_name_keeps_compatible_primary(self, _send_update, _log_event):
+        source = EPGSource.objects.create(name='Single Name', source_type='xmltv')
+        self._configure_source_file(source, [
+            ('single', 'Single Channel', None),
+            ('unnamed', None, None),
+        ])
+
+        self.assertTrue(parse_channels_only(source))
+        single = EPGData.objects.get(epg_source=source, tvg_id='single')
+        unnamed = EPGData.objects.get(epg_source=source, tvg_id='unnamed')
+        self.assertEqual(single.name, 'Single Channel')
+        self.assertEqual(single.alternative_names, [])
+        self.assertEqual(unnamed.name, 'unnamed')
+        self.assertEqual(unnamed.alternative_names, [])
 
     @patch('apps.epg.tasks.log_system_event')
     @patch('apps.epg.tasks.send_epg_update')
