@@ -365,10 +365,12 @@ class EPGIdentityEvidenceTests(TestCase):
             for epg in (self.left, self.right, third)
         ]
 
-        _exact_names, ambiguous_names = build_epg_name_matching_indexes(rows)
+        exact_names, ambiguous_names = build_epg_name_matching_indexes(rows)
 
-        # The matcher requires every distinct identity pair in a name group to
-        # be independently equivalent; A~B cannot mask A!=C.
+        # Exact assignment is independent from fusion evidence: it deterministically
+        # chooses a row, while approximate fallback remains ambiguous because A~B
+        # cannot mask the contradictory A-C and B-C pairs.
+        self.assertEqual(exact_names['universal channel']['id'], self.left.id)
         self.assertIn('universal', ambiguous_names)
 
     def test_alias_name_is_a_candidate_but_missing_evidence_stays_unknown(self):

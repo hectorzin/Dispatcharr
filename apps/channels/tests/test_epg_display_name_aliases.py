@@ -128,6 +128,11 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
         channel = Channel.objects.create(channel_number=901, name="DAZN MOTO")
         self.epg.alternative_names = ["DAZN MOTO"]
         self.epg.save(update_fields=["alternative_names"])
+        other_source = EPGSource.objects.create(name="Other exact guide", source_type="xmltv")
+        EPGData.objects.create(
+            epg_source=other_source, tvg_id="dazn.other", name="Other name",
+            alternative_names=["DAZN MOTO"],
+        )
         mock_redis.return_value.eval.return_value = 0
 
         result = match_epg_channels.run(_match_lock_reserved=True, _automatic=True)
@@ -140,7 +145,10 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
         result = self._match([self._channel(1, '  dazn moto  ')])
         self.assertEqual(result['channels_to_update'][0]['epg_data_id'], self.epg.id)
 
-    def test_ambiguous_exact_alias_is_not_matched_or_fuzzily_selected(self):
+    @patch('apps.epg.identity.compare_epg_identity_pairs')
+    def test_exact_alias_with_different_tvg_ids_matches_without_historical_evidence(
+        self, compare_identities,
+    ):
         other_source = EPGSource.objects.create(name='Other', source_type='xmltv')
         EPGData.objects.create(
             epg_source=other_source,
@@ -150,8 +158,85 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
         )
 
         result = self._match([self._channel(1, 'DAZN MOTO')])
-        self.assertEqual(result['channels_to_update'], [])
-        self.assertEqual(result['matched_channels'], [])
+        self.assertEqual(result['channels_to_update'][0]['epg_data_id'], self.epg.id)
+        self.assertEqual(len(result['matched_channels']), 1)
+        compare_identities.assert_not_called()
+
+    @patch('apps.epg.identity.compare_epg_identity_pairs')
+    def test_exact_primary_name_with_different_tvg_ids_uses_source_priority_without_history(
+        self, compare_identities,
+    ):
+        self.epg.name = 'M+ LaLigaTV'
+        self.epg.save(update_fields=['name'])
+        preferred_source = EPGSource.objects.create(
+            name='Higher priority', source_type='xmltv', priority=20,
+        )
+        preferred = EPGData.objects.create(
+            epg_source=preferred_source, tvg_id='mliga', name='M+ LaLigaTV',
+        )
+
+        result = self._match([self._channel(1, 'm+ laligatv')])
+
+        self.assertEqual(result['channels_to_update'][0]['epg_data_id'], preferred.id)
+        compare_identities.assert_not_called()
+
+    def test_exact_name_ties_break_by_source_id_then_epg_id(self):
+        from apps.channels.epg_matching import build_epg_name_matching_indexes
+
+        rows = [
+            {'id': 30, 'tvg_id': 'later-source', 'name': 'Tie Channel',
+             'alternative_names': [], 'epg_source_id': 9, 'epg_source_priority': 5},
+            {'id': 20, 'tvg_id': 'same-source-higher-id', 'name': 'Tie Channel',
+             'alternative_names': [], 'epg_source_id': 4, 'epg_source_priority': 5},
+            {'id': 10, 'tvg_id': 'same-source-lower-id', 'name': 'Tie Channel',
+             'alternative_names': [], 'epg_source_id': 4, 'epg_source_priority': 5},
+        ]
+
+        exact_index, _ambiguous = build_epg_name_matching_indexes(
+            list(reversed(rows)), ['Tie Channel'],
+        )
+
+        self.assertEqual(exact_index['tie channel']['id'], 10)
+
+    def test_exact_uhd_and_hd_names_remain_distinct(self):
+        hd = EPGData.objects.create(
+            epg_source=self.source, tvg_id='cine.hd', name='M+ Cine HD',
+        )
+        uhd_source = EPGSource.objects.create(name='UHD guide', source_type='xmltv')
+        uhd = EPGData.objects.create(
+            epg_source=uhd_source, tvg_id='cine.uhd', name='M+ Cine UHD',
+        )
+
+        result = self._match([
+            self._channel(1, 'M+ Cine HD'),
+            self._channel(2, 'M+ Cine UHD'),
+        ])
+
+        self.assertEqual(
+            {row['id']: row['epg_data_id'] for row in result['channels_to_update']},
+            {1: hd.id, 2: uhd.id},
+        )
+
+    @patch('apps.channels.epg_matching.send_single_channel_epg_match_result')
+    @patch('apps.channels.epg_matching.send_epg_matching_progress')
+    @patch('apps.epg.identity.compare_epg_identity_pairs')
+    def test_individual_exact_match_with_different_tvg_ids_needs_no_history(
+        self, compare_identities, _send_progress, _send_result,
+    ):
+        self.epg.name = 'M+ LaLigaTV'
+        self.epg.save(update_fields=['name'])
+        other_source = EPGSource.objects.create(name='Other LaLiga', source_type='xmltv')
+        EPGData.objects.create(
+            epg_source=other_source, tvg_id='mlaliga.es', name='M+ LaLigaTV',
+        )
+        channel = Channel.objects.create(channel_number=902, name='M+ LaLigaTV')
+
+        result = run_single_channel_epg_match(channel.id)
+
+        channel.refresh_from_db()
+        self.assertTrue(result['matched'])
+        self.assertEqual(channel.epg_data_id, self.epg.id)
+        compare_identities.assert_not_called()
 
     def test_same_display_name_with_distinct_tvg_ids_stays_unassigned(self):
         EPGData.objects.create(
@@ -173,7 +258,7 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
         self.assertEqual(result['channels_to_update'], [])
         self.assertEqual(result['matched_channels'], [])
 
-    def test_schedule_equivalence_resolves_ambiguous_name_by_source_priority(self):
+    def test_schedule_equivalence_resolves_ambiguous_approximate_name_by_source_priority(self):
         self.epg.tvg_id = 'signal.a'
         self.epg.name = 'La 1'
         self.epg.alternative_names = ['La Uno']
@@ -209,7 +294,7 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
                 observed_at=now,
             )
 
-        result = self._match([self._channel(1, 'La 1')])
+        result = self._match([self._channel(1, 'La 1!')])
 
         self.assertEqual(len(result['channels_to_update']), 1)
         self.assertEqual(result['channels_to_update'][0]['epg_data_id'], preferred.id)
@@ -250,7 +335,7 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
                 observed_at=now,
             )
 
-        channel = Channel.objects.create(channel_number=999, name='La 1')
+        channel = Channel.objects.create(channel_number=999, name='La 1!')
         result = run_single_channel_epg_match(channel.id)
 
         self.assertTrue(result['matched'])
