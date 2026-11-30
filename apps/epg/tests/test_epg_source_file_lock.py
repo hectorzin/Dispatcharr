@@ -93,3 +93,42 @@ class RefreshEpgDataDeferTests(TestCase):
             kwargs={"force": False, "_file_defer_retry": 1},
             countdown=_EPG_REFRESH_DEFER_SECONDS,
         )
+
+    @patch("apps.channels.tasks.request_epg_match_after_xmltv_refresh")
+    @patch("apps.channels.tasks.evaluate_series_rules.delay")
+    @patch("apps.epg.tasks.build_programme_index_task.delay")
+    @patch("apps.epg.tasks.TaskLockRenewer")
+    @patch("apps.epg.tasks.release_task_lock")
+    @patch("apps.epg.tasks.acquire_task_lock", return_value=True)
+    @patch("apps.epg.tasks._source_tvg_parse_count", return_value=0)
+    @patch("apps.epg.tasks.parse_programs_for_source", return_value=True)
+    @patch("apps.epg.tasks.parse_channels_only", return_value=True)
+    @patch("apps.epg.tasks.fetch_xmltv", return_value=True)
+    def test_successful_xmltv_refresh_queues_matching_after_file_lock_release(
+        self, _fetch, _parse_channels, _parse_programmes, _parse_count,
+        _acquire_lock, release_lock, _lock_renewer, _build_index,
+        _evaluate_rules, request_match,
+    ):
+        events = []
+        release_lock.side_effect = lambda *_args: events.append("released")
+        request_match.side_effect = lambda: events.append("match queued")
+
+        _refresh_epg_data_impl(self.source.id)
+
+        self.assertEqual(events, ["released", "match queued"])
+
+    @patch("apps.channels.tasks.request_epg_match_after_xmltv_refresh")
+    @patch("apps.epg.tasks.TaskLockRenewer")
+    @patch("apps.epg.tasks.release_task_lock")
+    @patch("apps.epg.tasks.acquire_task_lock", return_value=True)
+    @patch("apps.epg.tasks._source_tvg_parse_count", return_value=0)
+    @patch("apps.epg.tasks.parse_programs_for_source", return_value=False)
+    @patch("apps.epg.tasks.parse_channels_only", return_value=True)
+    @patch("apps.epg.tasks.fetch_xmltv", return_value=True)
+    def test_failed_xmltv_import_does_not_queue_matching(
+        self, _fetch, _parse_channels, _parse_programmes, _parse_count,
+        _acquire_lock, _release_lock, _lock_renewer, request_match,
+    ):
+        _refresh_epg_data_impl(self.source.id)
+
+        request_match.assert_not_called()

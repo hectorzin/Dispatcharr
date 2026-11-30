@@ -66,6 +66,29 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
         )
         self.assertEqual(EPGData.objects.count(), 1)
 
+    @patch("apps.channels.tasks.cleanup_after_matching")
+    @patch("core.utils.cleanup_memory")
+    @patch("apps.channels.tasks.RedisClient.get_client")
+    @patch("apps.channels.tasks.TaskLockRenewer")
+    @patch("apps.channels.epg_matching._dispatch_program_parse_for_epg_assignments")
+    @patch("core.utils.send_websocket_update")
+    def test_global_auto_match_assigns_pending_channel_by_new_alias(
+        self, _send_update, _dispatch_parse, _lock_renewer, mock_redis, _cleanup_memory,
+        _cleanup_matching,
+    ):
+        from apps.channels.tasks import match_epg_channels
+
+        channel = Channel.objects.create(channel_number=901, name="DAZN MOTO")
+        self.epg.alternative_names = ["DAZN MOTO"]
+        self.epg.save(update_fields=["alternative_names"])
+        mock_redis.return_value.eval.return_value = 0
+
+        result = match_epg_channels.run(_match_lock_reserved=True)
+
+        channel.refresh_from_db()
+        self.assertIn("1 channel(s) updated", result)
+        self.assertEqual(channel.epg_data_id, self.epg.id)
+
     def test_name_matching_ignores_case_and_outer_whitespace(self):
         result = self._match([self._channel(1, '  dazn moto  ')])
         self.assertEqual(result['channels_to_update'][0]['epg_data_id'], self.epg.id)

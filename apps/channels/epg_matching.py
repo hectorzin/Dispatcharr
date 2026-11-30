@@ -546,13 +546,15 @@ def _record_epg_match(
     )
 
 
-def apply_matched_epg_to_channels(channels_to_update_dicts):
+def apply_matched_epg_to_channels(channels_to_update_dicts, *, only_if_unassigned=False):
     """
     Assign matched EPG rows to channels using two DB queries (channels + EPG).
 
     Skips channels that already have the matched EPG. Returns association dicts
     for channels whose epg_data assignment actually changed, and dispatches
-    program-parse tasks only for those new assignments.
+    program-parse tasks only for those new assignments. When only_if_unassigned
+    is true, both Channel.epg_data and its manual override must still be empty
+    in the final UPDATE.
     """
     from apps.channels.models import Channel
 
@@ -568,6 +570,7 @@ def apply_matched_epg_to_channels(channels_to_update_dicts):
 
     changed_associations = []
     channels_to_bulk = []
+    expected_epg_by_channel = {}
     for channel_obj in channels_list:
         epg_data_id = epg_mapping.get(channel_obj.id)
         if not epg_data_id:
@@ -588,16 +591,43 @@ def apply_matched_epg_to_channels(channels_to_update_dicts):
             continue
         epg_data_obj = epg_by_id.get(epg_data_id)
         if epg_data_obj:
+            if only_if_unassigned and channel_obj.epg_data_id is not None:
+                continue
             channel_obj.epg_data = epg_data_obj
             channels_to_bulk.append(channel_obj)
-            changed_associations.append(
-                {"channel_id": channel_obj.id, "epg_data_id": epg_data_id}
-            )
+            expected_epg_by_channel[channel_obj.id] = epg_data_id
         else:
             logger.error(f"EPG data {epg_data_id} not found for channel {channel_obj.id}")
 
     if channels_to_bulk:
-        Channel.objects.bulk_update(channels_to_bulk, ["epg_data"])
+        update_queryset = Channel.objects.filter(
+            id__in=[channel.id for channel in channels_to_bulk]
+        )
+        if only_if_unassigned:
+            # The channel may have been assigned after the matcher loaded it.
+            # Keep the NULL predicate in the UPDATE itself so a concurrent
+            # manual assignment always wins.
+            update_queryset = update_queryset.filter(
+                epg_data__isnull=True,
+                override__epg_data__isnull=True,
+            )
+        update_queryset.bulk_update(channels_to_bulk, ["epg_data"])
+
+        if only_if_unassigned:
+            actual_epg_by_channel = dict(
+                Channel.objects.filter(id__in=expected_epg_by_channel)
+                .values_list("id", "epg_data_id")
+            )
+            changed_associations = [
+                {"channel_id": channel_id, "epg_data_id": expected_epg_id}
+                for channel_id, expected_epg_id in expected_epg_by_channel.items()
+                if actual_epg_by_channel.get(channel_id) == expected_epg_id
+            ]
+        else:
+            changed_associations = [
+                {"channel_id": channel.id, "epg_data_id": expected_epg_by_channel[channel.id]}
+                for channel in channels_to_bulk
+            ]
 
     parse_dispatched = _dispatch_program_parse_for_epg_assignments(changed_associations)
     if parse_dispatched:

@@ -647,6 +647,19 @@ def _refresh_epg_data_impl(source_id, force=False, _file_defer_retry=0):
             file_lock_renewer.stop()
             release_task_lock(_EPG_SOURCE_FILE_LOCK, source.id)
 
+        # Run the existing channel matcher only after the complete XMLTV
+        # import committed its catalogue, programmes and identity signatures.
+        # This is deliberately outside the source-file lock. Queue failures
+        # must not turn a successful import into a failed refresh.
+        try:
+            from apps.channels.tasks import request_epg_match_after_xmltv_refresh
+
+            request_epg_match_after_xmltv_refresh()
+        except Exception:
+            logger.exception(
+                "XMLTV import succeeded, but post-import EPG matching could not be queued"
+            )
+
         # Index build runs after the file lock is released so it does not
         # compete with download/parse for the same XML on disk.
         build_programme_index_task.delay(source.id)
