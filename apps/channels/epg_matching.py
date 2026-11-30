@@ -250,7 +250,7 @@ def _active_epg_lookup_queryset():
         .filter(epg_source__is_active=True)
         .values(
             'id', 'tvg_id', 'name', 'alternative_names',
-            'equivalent_tvg_ids', 'epg_source_id', 'epg_source__priority',
+            'epg_source_id', 'epg_source__priority',
         )
     )
 
@@ -273,7 +273,6 @@ def _row_from_epg_values(values_row):
         'original_tvg_id': tvg_id,
         'name': values_row['name'],
         'alternative_names': values_row.get('alternative_names') or [],
-        'equivalent_tvg_ids': values_row.get('equivalent_tvg_ids') or [],
         'epg_source_id': values_row['epg_source_id'],
         'epg_source_priority': values_row.get('epg_source__priority') or 0,
     }
@@ -326,72 +325,6 @@ def _exact_name_key(name):
     return name.strip().casefold() if isinstance(name, str) else ''
 
 
-def _epg_identity_map(epg_data):
-    """Collapse only complete, consistent source-declared TVG ID groups."""
-    parent = {}
-    declarations_by_id = {}
-
-    def find(value):
-        parent.setdefault(value, value)
-        if parent[value] != value:
-            parent[value] = find(parent[value])
-        return parent[value]
-
-    def union(left, right):
-        left_root, right_root = find(left), find(right)
-        if left_root != right_root:
-            parent[max(left_root, right_root)] = min(left_root, right_root)
-
-    for row in epg_data:
-        tvg_id = row.get('tvg_id')
-        if not tvg_id:
-            continue
-        tvg_id = tvg_id.strip().casefold()
-        find(tvg_id)
-        equivalent_ids = row.get('equivalent_tvg_ids') or []
-        if not isinstance(equivalent_ids, list):
-            continue
-        normalized_ids = [
-            equivalent_id.strip().casefold()
-            for equivalent_id in equivalent_ids
-            if isinstance(equivalent_id, str) and equivalent_id.strip()
-        ]
-        if len(normalized_ids) != len(equivalent_ids) or len(set(normalized_ids)) != len(normalized_ids):
-            continue
-        group = frozenset([tvg_id, *normalized_ids])
-        if len(group) < 2:
-            continue
-        declarations_by_id.setdefault(tvg_id, set()).add(group)
-
-    declared_groups = {
-        group
-        for groups in declarations_by_id.values()
-        for group in groups
-    }
-    valid_groups = {
-        group
-        for group in declared_groups
-        if all(declarations_by_id.get(member) == {group} for member in group)
-    }
-    for group in valid_groups:
-        members = sorted(group)
-        for member in members[1:]:
-            union(members[0], member)
-
-    identities = {}
-    for row in epg_data:
-        tvg_id = row.get('tvg_id')
-        if not tvg_id:
-            identities[id(row)] = ('id', row['id'])
-            continue
-        normalized_id = tvg_id.strip().casefold()
-        root = find(normalized_id)
-        identities[id(row)] = (
-            ('equivalent_tvg_ids', root) if root in parent else ('tvg_id', normalized_id)
-        )
-    return identities
-
-
 def build_epg_name_matching_indexes(epg_data):
     """Build exact and normalized name indexes, excluding ambiguous candidates.
 
@@ -404,11 +337,10 @@ def build_epg_name_matching_indexes(epg_data):
     candidates = {}
     names_by_row = {}
     preferred_rows = {}
-    identities = _epg_identity_map(epg_data)
     for row in epg_data:
         names = _row_names(row)
         names_by_row[id(row)] = names
-        identity = identities[id(row)]
+        identity = ('tvg_id', row['tvg_id']) if row.get('tvg_id') else ('id', row['id'])
         preferred_rows.setdefault(identity, row)
         for name in names:
             key = _exact_name_key(name)
@@ -431,7 +363,7 @@ def build_epg_name_matching_indexes(epg_data):
     normalized_candidates = {}
     normalized_names_by_row = {}
     for row in epg_data:
-        identity = identities[id(row)]
+        identity = ('tvg_id', row['tvg_id']) if row.get('tvg_id') else ('id', row['id'])
         normalized_names = list(dict.fromkeys(
             normalize_name(name)
             for name in names_by_row[id(row)]
@@ -459,19 +391,25 @@ def lookup_epg_by_exact_name(name):
     if not key:
         return False, None
     candidates = {}
-    matching_rows = []
-    for values_row in _active_epg_lookup_queryset().order_by('-epg_source__priority', 'id').iterator(chunk_size=500):
+    for values_row in _active_epg_lookup_queryset().iterator(chunk_size=500):
         row = _row_from_epg_values(values_row)
         if any(_exact_name_key(epg_name) == key for epg_name in _row_names(row)):
-            matching_rows.append(row)
-    identities = _epg_identity_map(matching_rows)
-    for row in matching_rows:
-        candidates.setdefault(identities[id(row)], row)
+            identity = ('tvg_id', row['tvg_id']) if row.get('tvg_id') else ('id', row['id'])
+            candidates.setdefault(identity, row)
     if not candidates:
         return False, None
     if len(candidates) > 1:
         return True, None
-    row = next(iter(candidates.values()))
+    identity, row = next(iter(candidates.items()))
+    if identity[0] == 'tvg_id':
+        preferred_values = (
+            _active_epg_lookup_queryset()
+            .filter(tvg_id__iexact=row['original_tvg_id'])
+            .order_by('-epg_source__priority', 'id')
+            .first()
+        )
+        if preferred_values:
+            row = _row_from_epg_values(preferred_values)
     return True, row
 
 

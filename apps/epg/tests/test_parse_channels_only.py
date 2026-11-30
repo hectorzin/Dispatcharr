@@ -1,6 +1,5 @@
 import os
 import tempfile
-import json
 from unittest.mock import patch
 
 from django.test import TestCase
@@ -37,11 +36,6 @@ def _channels_xml(channels):
     return handle.name
 
 
-def _equivalence_comment(ids):
-    payload = json.dumps(ids, separators=(',', ':')).encode('utf-8').hex()
-    return f'<!--dispatcharr-equivalent-ids-v1:{payload}-->'
-
-
 class ParseChannelsOnlyPaginationTests(TestCase):
     def tearDown(self):
         if getattr(self, 'xml_path', None) and os.path.exists(self.xml_path):
@@ -51,78 +45,6 @@ class ParseChannelsOnlyPaginationTests(TestCase):
         self.xml_path = _channels_xml(channels)
         source.file_path = self.xml_path
         source.save(update_fields=['file_path'])
-
-    def _configure_xml(self, source, payload):
-        handle = tempfile.NamedTemporaryFile(
-            mode='w', suffix='.xml', delete=False, encoding='utf-8',
-        )
-        handle.write(payload)
-        handle.close()
-        self.xml_path = handle.name
-        source.file_path = self.xml_path
-        source.save(update_fields=['file_path'])
-
-    @patch('apps.epg.tasks.log_system_event')
-    @patch('apps.epg.tasks.send_epg_update')
-    def test_imports_equivalents_and_clears_stale_metadata(
-        self, _send_update, _log_event,
-    ):
-        source = EPGSource.objects.create(name='Equivalences', source_type='xmltv')
-        prefix = '<tv>'
-        equivalence_comment = _equivalence_comment(['la1.es', 'tve'])
-        self._configure_xml(source, prefix + (
-            '<channel id="tve"><display-name>LA 1</display-name>'
-            f'{equivalence_comment}</channel>'
-            '<channel id="la1.es"><display-name>LA 1</display-name>'
-            f'{equivalence_comment}</channel>'
-            '</tv>'
-        ))
-
-        self.assertTrue(parse_channels_only(source))
-        tve = EPGData.objects.get(epg_source=source, tvg_id='tve')
-        clone = EPGData.objects.get(epg_source=source, tvg_id='la1.es')
-        self.assertEqual(tve.equivalent_tvg_ids, ['la1.es'])
-        self.assertEqual(clone.equivalent_tvg_ids, ['tve'])
-
-        self._configure_xml(source, '<tv><channel id="tve"><display-name>LA 1</display-name></channel></tv>')
-        self.assertTrue(parse_channels_only(source))
-        tve.refresh_from_db()
-        self.assertEqual(tve.equivalent_tvg_ids, [])
-
-    @patch('apps.epg.tasks.log_system_event')
-    @patch('apps.epg.tasks.send_epg_update')
-    def test_rejects_missing_malformed_and_contradictory_equivalence_groups(
-        self, _send_update, _log_event,
-    ):
-        invalid_feeds = {
-            'missing reference': (
-                '<channel id="a"><display-name>Same</display-name>'
-                f'{_equivalence_comment(["a", "missing"])}</channel>'
-            ),
-            'contradictory members': (
-                '<channel id="a"><display-name>Same</display-name>'
-                f'{_equivalence_comment(["a", "b"])}</channel>'
-                '<channel id="b"><display-name>Same</display-name>'
-                f'{_equivalence_comment(["b", "c"])}</channel>'
-                '<channel id="c"><display-name>Same</display-name>'
-                f'{_equivalence_comment(["b", "c"])}</channel>'
-            ),
-            'malformed payload': (
-                '<channel id="a"><display-name>Same</display-name>'
-                '<!--dispatcharr-equivalent-ids-v1:not-hex--></channel>'
-            ),
-            'duplicate member': (
-                '<channel id="a"><display-name>Same</display-name>'
-                f'{_equivalence_comment(["a", "b", "b"])}</channel>'
-            ),
-        }
-        for label, channels_xml in invalid_feeds.items():
-            with self.subTest(label=label):
-                source = EPGSource.objects.create(name=f'Invalid {label}', source_type='xmltv')
-                self._configure_xml(source, f'<tv>{channels_xml}</tv>')
-
-                self.assertFalse(parse_channels_only(source))
-                self.assertFalse(EPGData.objects.filter(epg_source=source).exists())
 
     @patch('apps.epg.tasks.log_system_event')
     @patch('apps.epg.tasks.send_epg_update')

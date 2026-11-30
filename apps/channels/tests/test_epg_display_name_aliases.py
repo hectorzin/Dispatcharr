@@ -80,6 +80,26 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
         self.assertEqual(result['channels_to_update'], [])
         self.assertEqual(result['matched_channels'], [])
 
+    def test_same_display_name_with_distinct_tvg_ids_stays_unassigned(self):
+        EPGData.objects.create(
+            epg_source=self.source,
+            tvg_id='tve',
+            name='La 1',
+            alternative_names=[],
+        )
+        other_source = EPGSource.objects.create(name='Second guide', source_type='xmltv')
+        EPGData.objects.create(
+            epg_source=other_source,
+            tvg_id='la1.es',
+            name='La 1',
+            alternative_names=[],
+        )
+
+        result = self._match([self._channel(1, 'LA1')])
+
+        self.assertEqual(result['channels_to_update'], [])
+        self.assertEqual(result['matched_channels'], [])
+
     def test_ambiguous_normalized_alias_is_removed_from_fuzzy_fallback(self):
         self.epg.name = 'Sports Network'
         self.epg.save(update_fields=['name'])
@@ -163,116 +183,6 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
 
         result = self._match([self._channel(1, 'DAZN MOTO')])
         self.assertEqual(result['channels_to_update'][0]['epg_data_id'], preferred_copy.id)
-
-    def test_declared_equivalent_tvg_ids_collapse_exact_name_ambiguity(self):
-        self.epg.tvg_id = 'tve'
-        self.epg.name = 'LA 1'
-        self.epg.equivalent_tvg_ids = ['la1.es']
-        self.epg.save(update_fields=['tvg_id', 'name', 'equivalent_tvg_ids'])
-        EPGData.objects.create(
-            epg_source=self.source,
-            tvg_id='la1.es',
-            name='LA 1',
-            equivalent_tvg_ids=['tve'],
-        )
-
-        result = self._match([self._channel(1, 'LA 1')])
-
-        self.assertEqual(len(result['channels_to_update']), 1)
-        self.assertEqual(result['channels_to_update'][0]['epg_data_id'], self.epg.id)
-
-    def test_spanish_clone_pairs_match_each_display_name(self):
-        clones = [
-            ('tve', 'la1.es', 'LA 1'),
-            ('la2', 'la2.es', 'LA 2'),
-            ('t5', 'telecinco.es', 'TELECINCO'),
-            ('etb1', 'cima.es.etb1', 'ETB 1'),
-        ]
-        self.epg.name = 'Unrelated Test Channel'
-        self.epg.save(update_fields=['name'])
-        expected_ids = []
-        for primary, clone_id, display_name in clones:
-            first = EPGData.objects.create(
-                epg_source=self.source,
-                tvg_id=primary,
-                name=display_name,
-                equivalent_tvg_ids=[clone_id],
-            )
-            EPGData.objects.create(
-                epg_source=self.source,
-                tvg_id=clone_id,
-                name=display_name,
-                equivalent_tvg_ids=[primary],
-            )
-            expected_ids.append(first.id)
-
-        result = self._match([
-            self._channel(index, display_name)
-            for index, (_, _, display_name) in enumerate(clones, start=1)
-        ])
-
-        self.assertEqual(
-            [channel['epg_data_id'] for channel in result['channels_to_update']],
-            expected_ids,
-        )
-
-    def test_real_a3_collision_remains_ambiguous_without_equivalence_declaration(self):
-        self.epg.tvg_id = 'a3'
-        self.epg.name = 'A3'
-        self.epg.alternative_names = []
-        self.epg.save(update_fields=['tvg_id', 'name', 'alternative_names'])
-        other_source = EPGSource.objects.create(name='Algerian EPG', source_type='xmltv')
-        EPGData.objects.create(epg_source=other_source, tvg_id='a3.dz', name='A3')
-
-        result = self._match([self._channel(1, 'A3')])
-
-        self.assertEqual(result['channels_to_update'], [])
-
-    def test_transitive_equivalence_is_applied_without_merging_programme_or_id_rows(self):
-        self.epg.tvg_id = 'a3'
-        self.epg.name = 'Antena 3'
-        self.epg.equivalent_tvg_ids = ['antena3.es', 'a3.hd']
-        self.epg.save(update_fields=['tvg_id', 'name', 'equivalent_tvg_ids'])
-        clone = EPGData.objects.create(
-            epg_source=self.source,
-            tvg_id='antena3.es',
-            name='Antena 3',
-            equivalent_tvg_ids=['a3', 'a3.hd'],
-        )
-        third = EPGData.objects.create(
-            epg_source=self.source,
-            tvg_id='a3.hd',
-            name='Antena 3',
-            equivalent_tvg_ids=['a3', 'antena3.es'],
-        )
-
-        result = self._match([self._channel(1, 'Antena 3')])
-
-        self.assertEqual(EPGData.objects.count(), 3)
-        self.assertIn(result['channels_to_update'][0]['epg_data_id'], {self.epg.id, clone.id, third.id})
-
-    def test_contradictory_groups_from_different_sources_do_not_collapse_names(self):
-        self.epg.tvg_id = 'a'
-        self.epg.name = 'Shared Name'
-        self.epg.equivalent_tvg_ids = ['b']
-        self.epg.save(update_fields=['tvg_id', 'name', 'equivalent_tvg_ids'])
-        EPGData.objects.create(
-            epg_source=self.source, tvg_id='b', name='Shared Name',
-            equivalent_tvg_ids=['a'],
-        )
-        conflicting_source = EPGSource.objects.create(name='Conflicting EPG', source_type='xmltv')
-        EPGData.objects.create(
-            epg_source=conflicting_source, tvg_id='a', name='Shared Name',
-            equivalent_tvg_ids=['c'],
-        )
-        EPGData.objects.create(
-            epg_source=conflicting_source, tvg_id='c', name='Shared Name',
-            equivalent_tvg_ids=['a'],
-        )
-
-        result = self._match([self._channel(1, 'Shared Name')])
-
-        self.assertEqual(result['channels_to_update'], [])
 
     def test_tvg_id_priority_precedes_exact_name_alias(self):
         other_source = EPGSource.objects.create(

@@ -70,7 +70,6 @@ from core.utils import (
 
 logger = logging.getLogger(__name__)
 
-_XMLTV_EQUIVALENCE_COMMENT_PREFIX = 'dispatcharr-equivalent-ids-v1:'
 
 _EPG_SOURCE_FILE_LOCK = 'epg_source_file'
 _EPG_REFRESH_DEFER_SECONDS = 15
@@ -444,80 +443,6 @@ def _open_xmltv_file(file_path: str):
     # No XML declaration found; insert DOCTYPE at the very start of the file.
     f.seek(0)
     return _PrependStream(_HTML_ENTITY_DOCTYPE, f)
-
-
-def _read_xmltv_equivalences(file_path: str) -> dict[str, list[str]]:
-    """Read and validate complete equivalence groups before importing any rows.
-
-    A group is accepted only when every member exists in this XMLTV document
-    and declares the same complete group. This prevents a dangling or
-    contradictory comment from merging unrelated EPG identities.
-    """
-    channel_ids: dict[str, set[str]] = defaultdict(set)
-    channel_occurrences: dict[str, int] = defaultdict(int)
-    declarations: dict[str, frozenset[str]] = {}
-    stream = _open_xmltv_file(file_path)
-    try:
-        for _, element in etree.iterparse(
-            stream, events=('end',), tag='channel', recover=True,
-            remove_blank_text=True,
-        ):
-            channel_id = (element.get('id') or '').strip()
-            if channel_id:
-                key = channel_id.casefold()
-                channel_ids[key].add(channel_id)
-                channel_occurrences[key] += 1
-                markers = [
-                    child.text or '' for child in element
-                    if isinstance(child, etree._Comment)
-                    and (child.text or '').startswith(_XMLTV_EQUIVALENCE_COMMENT_PREFIX)
-                ]
-                if markers:
-                    if len(markers) != 1 or key in declarations:
-                        raise ValueError(f'XMLTV channel {channel_id!r} has repeated equivalence comments')
-                    encoded = markers[0][len(_XMLTV_EQUIVALENCE_COMMENT_PREFIX):]
-                    try:
-                        declared_ids = json.loads(bytes.fromhex(encoded).decode('utf-8'))
-                    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        raise ValueError(f'XMLTV channel {channel_id!r} has an invalid equivalence comment') from exc
-                    if (
-                        not isinstance(declared_ids, list)
-                        or len(declared_ids) < 2
-                        or any(not isinstance(value, str) or not value.strip() for value in declared_ids)
-                    ):
-                        raise ValueError(f'XMLTV channel {channel_id!r} has an invalid equivalence group')
-                    normalized_ids = [value.strip().casefold() for value in declared_ids]
-                    if len(normalized_ids) != len(set(normalized_ids)) or key not in normalized_ids:
-                        raise ValueError(f'XMLTV channel {channel_id!r} has a contradictory equivalence group')
-                    declarations[key] = frozenset(normalized_ids)
-            element.clear()
-    finally:
-        stream.close()
-
-    if not declarations:
-        return {}
-
-    for channel_id, group in declarations.items():
-        for member_id in group:
-            if member_id not in channel_ids:
-                raise ValueError(
-                    f'XMLTV equivalence for {channel_id!r} references missing channel {member_id!r}'
-                )
-            if channel_occurrences[member_id] != 1:
-                raise ValueError(f'XMLTV equivalence references duplicate channel ID {member_id!r}')
-            if declarations.get(member_id) != group:
-                raise ValueError(
-                    f'XMLTV channel equivalences are incomplete or contradictory for {member_id!r}'
-                )
-
-    canonical_ids = {key: next(iter(values)) for key, values in channel_ids.items()}
-    return {
-        canonical_ids[channel_id]: sorted(
-            (canonical_ids[member] for member in group if member != channel_id),
-            key=str.casefold,
-        )
-        for channel_id, group in declarations.items()
-    }
 
 
 def validate_icon_url_fast(icon_url, max_length=None):
@@ -1442,12 +1367,6 @@ def parse_channels_only(source):
 
     process = None
     should_log_memory = False
-    # The finally cleanup runs even when equivalence validation rejects the
-    # source before the normal streaming parser initializes these collections.
-    existing_epgs = {}
-    epgs_to_create = []
-    epgs_to_update = []
-
     try:
         # Check if the file exists
         if not os.path.exists(file_path):
@@ -1499,9 +1418,6 @@ def parse_channels_only(source):
                     ws_error="No URL provided",
                 )
                 return False
-
-        # Validate every declared group before any EPGData rows are written.
-        validated_equivalences = _read_xmltv_equivalences(file_path)
 
         # Initialize process variable for memory tracking only in debug mode
         try:
@@ -1590,7 +1506,6 @@ def parse_channels_only(source):
                         scanned_tvg_ids.add(tvg_id)
                         display_name = None
                         alternative_names = []
-                        equivalent_tvg_ids = validated_equivalences.get(tvg_id, [])
                         seen_display_names = set()
                         icon_url = None
                         for child in elem:
@@ -1636,7 +1551,6 @@ def parse_channels_only(source):
                                         tvg_id=tvg_id,
                                         name=display_name,
                                         alternative_names=alternative_names,
-                                        equivalent_tvg_ids=equivalent_tvg_ids,
                                         icon_url=icon_url,
                                         epg_source=source,
                                     ))
@@ -1652,9 +1566,6 @@ def parse_channels_only(source):
                                 needs_update = True
                             if epg_obj.alternative_names != alternative_names:
                                 epg_obj.alternative_names = alternative_names
-                                needs_update = True
-                            if epg_obj.equivalent_tvg_ids != equivalent_tvg_ids:
-                                epg_obj.equivalent_tvg_ids = equivalent_tvg_ids
                                 needs_update = True
                             if epg_obj.icon_url != icon_url:
                                 epg_obj.icon_url = icon_url
@@ -1672,7 +1583,6 @@ def parse_channels_only(source):
                                 tvg_id=tvg_id,
                                 name=display_name,
                                 alternative_names=alternative_names,
-                                equivalent_tvg_ids=equivalent_tvg_ids,
                                 icon_url=icon_url,
                                 epg_source=source,
                             ))
@@ -1696,7 +1606,7 @@ def parse_channels_only(source):
                         logger.info(f"[parse_channels_only] Bulk updating {len(epgs_to_update)} EPG entries")
                         if process:
                             logger.info(f"[parse_channels_only] Memory before bulk_update: {process.memory_info().rss / 1024 / 1024:.2f} MB")
-                        EPGData.objects.bulk_update(epgs_to_update, ["name", "alternative_names", "equivalent_tvg_ids", "icon_url"])
+                        EPGData.objects.bulk_update(epgs_to_update, ["name", "alternative_names", "icon_url"])
                         if process:
                             logger.info(f"[parse_channels_only] Memory after bulk_update: {process.memory_info().rss / 1024 / 1024:.2f} MB")
                         epgs_to_update = []
@@ -1799,7 +1709,7 @@ def parse_channels_only(source):
             logger.debug(f"[parse_channels_only] Created final batch of {len(epgs_to_create)} EPG entries")
 
         if epgs_to_update:
-            EPGData.objects.bulk_update(epgs_to_update, ["name", "alternative_names", "equivalent_tvg_ids", "icon_url"])
+            EPGData.objects.bulk_update(epgs_to_update, ["name", "alternative_names", "icon_url"])
             logger.debug(f"[parse_channels_only] Updated final batch of {len(epgs_to_update)} EPG entries")
 
         # Clean up stale EPGData: entries that existed before the scan but weren't seen, and aren't mapped to any channel.
