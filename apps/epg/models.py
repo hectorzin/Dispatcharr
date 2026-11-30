@@ -172,6 +172,38 @@ class EPGData(models.Model):
     def __str__(self):
         return f"EPG Data for {self.name}"
 
+
+class EPGProgramSignature(models.Model):
+    """Compact schedule evidence for one fixed UTC time window.
+
+    This intentionally stores no programme text and is independent of whether
+    the EPG row is assigned to a Dispatcharr channel.
+    """
+    epg = models.ForeignKey(
+        EPGData,
+        on_delete=models.CASCADE,
+        related_name="program_signatures",
+    )
+    window_start = models.DateTimeField()
+    fingerprint = models.CharField(max_length=64)
+    program_count = models.PositiveIntegerField(default=0)
+    coverage_bitmap = models.CharField(max_length=180, default='0')
+    observed_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("epg", "window_start"),
+                name="epg_program_signature_window_uniq",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=("window_start", "epg"), name="epg_sig_window_epg_idx"),
+        ]
+
+    def __str__(self):
+        return f"Schedule signature for EPG {self.epg_id} at {self.window_start}"
+
 class ProgramData(models.Model):
     epg = models.ForeignKey(EPGData, on_delete=models.CASCADE, related_name="programs")
     start_time = models.DateTimeField()

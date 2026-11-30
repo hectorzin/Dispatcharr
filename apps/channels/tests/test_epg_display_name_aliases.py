@@ -10,6 +10,9 @@ from apps.channels.epg_matching import (
 )
 from apps.channels.models import Channel
 from apps.epg.models import EPGData, EPGSource
+from apps.epg.identity import add_programme_to_signature, finalize_programme_signatures, persist_programme_signatures
+from datetime import timedelta, timezone as dt_timezone
+from django.utils import timezone
 
 
 class EPGDisplayNameAliasMatchingTests(TestCase):
@@ -99,6 +102,90 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
 
         self.assertEqual(result['channels_to_update'], [])
         self.assertEqual(result['matched_channels'], [])
+
+    def test_schedule_equivalence_resolves_ambiguous_name_by_source_priority(self):
+        self.epg.tvg_id = 'signal.a'
+        self.epg.name = 'La 1'
+        self.epg.alternative_names = ['La Uno']
+        self.epg.save(update_fields=['tvg_id', 'name', 'alternative_names'])
+        preferred_source = EPGSource.objects.create(
+            name='Preferred guide', source_type='xmltv', priority=20,
+        )
+        preferred = EPGData.objects.create(
+            epg_source=preferred_source,
+            tvg_id='signal.b',
+            name='La Uno',
+            alternative_names=['La 1'],
+        )
+
+        now = timezone.now()
+        day = now.astimezone(dt_timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0,
+        ) - timedelta(days=4)
+        for epg in (self.epg, preferred):
+            accumulators = {}
+            for day_offset in range(4):
+                for hour in (0, 12):
+                    window_start = day + timedelta(days=day_offset, hours=hour)
+                    for index in range(18):
+                        start = window_start + timedelta(minutes=40 * index)
+                        add_programme_to_signature(
+                            accumulators, epg.id, start, start + timedelta(minutes=40),
+                            f'Bulletin {window_start.isoformat()} {index}',
+                        )
+            persist_programme_signatures(
+                epg.epg_source_id,
+                finalize_programme_signatures(accumulators),
+                observed_at=now,
+            )
+
+        result = self._match([self._channel(1, 'La 1')])
+
+        self.assertEqual(len(result['channels_to_update']), 1)
+        self.assertEqual(result['channels_to_update'][0]['epg_data_id'], preferred.id)
+
+    @patch('apps.channels.epg_matching.send_single_channel_epg_match_result')
+    @patch('apps.channels.epg_matching.send_epg_matching_progress')
+    def test_individual_match_resolves_dense_schedule_equivalence(
+        self, _send_progress, _send_result,
+    ):
+        self.epg.tvg_id = 'signal.a'
+        self.epg.name = 'La 1'
+        self.epg.alternative_names = []
+        self.epg.save(update_fields=['tvg_id', 'name', 'alternative_names'])
+        preferred_source = EPGSource.objects.create(
+            name='Individual preferred', source_type='xmltv', priority=10,
+        )
+        preferred = EPGData.objects.create(
+            epg_source=preferred_source, tvg_id='signal.b', name='La 1',
+        )
+        now = timezone.now()
+        day = now.astimezone(dt_timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0,
+        ) - timedelta(days=4)
+        for epg in (self.epg, preferred):
+            accumulators = {}
+            for day_offset in range(4):
+                for hour in (0, 12):
+                    window_start = day + timedelta(days=day_offset, hours=hour)
+                    for index in range(18):
+                        start = window_start + timedelta(minutes=40 * index)
+                        add_programme_to_signature(
+                            accumulators, epg.id, start, start + timedelta(minutes=40),
+                            f'Individual bulletin {window_start.isoformat()} {index}',
+                        )
+            persist_programme_signatures(
+                epg.epg_source_id,
+                finalize_programme_signatures(accumulators),
+                observed_at=now,
+            )
+
+        channel = Channel.objects.create(channel_number=999, name='La 1')
+        result = run_single_channel_epg_match(channel.id)
+
+        self.assertTrue(result['matched'])
+        channel.refresh_from_db()
+        self.assertEqual(channel.epg_data_id, preferred.id)
 
     def test_ambiguous_normalized_alias_is_removed_from_fuzzy_fallback(self):
         self.epg.name = 'Sports Network'

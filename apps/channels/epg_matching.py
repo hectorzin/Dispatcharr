@@ -295,7 +295,9 @@ def build_epg_matching_catalog():
     per tvg_id after priority sorting.
     """
     epg_data = []
-    for values_row in _active_epg_fuzzy_queryset().iterator(chunk_size=500):
+    for values_row in _active_epg_fuzzy_queryset().order_by(
+        '-epg_source__priority', 'epg_source_id', 'id'
+    ).iterator(chunk_size=500):
         row = _row_from_epg_values(values_row)
         row['norm_name'] = normalize_name(row['name'])
         epg_data.append(row)
@@ -325,7 +327,7 @@ def _exact_name_key(name):
     return name.strip().casefold() if isinstance(name, str) else ''
 
 
-def build_epg_name_matching_indexes(epg_data):
+def build_epg_name_matching_indexes(epg_data, channel_names=None):
     """Build exact and normalized name indexes, excluding ambiguous candidates.
 
     Copies of the same TVG ID from different sources share one identity and the
@@ -335,17 +337,20 @@ def build_epg_name_matching_indexes(epg_data):
     names so callers can stop fallback before scanning any other candidate.
     """
     candidates = {}
+    candidate_rows = {}
     names_by_row = {}
     preferred_rows = {}
+    normalized_rows = {}
     for row in epg_data:
         names = _row_names(row)
         names_by_row[id(row)] = names
-        identity = ('tvg_id', row['tvg_id']) if row.get('tvg_id') else ('id', row['id'])
+        identity = ('tvg_id', row['tvg_id'].casefold()) if row.get('tvg_id') else ('id', row['id'])
         preferred_rows.setdefault(identity, row)
         for name in names:
             key = _exact_name_key(name)
             if key:
                 candidates.setdefault(key, set()).add(identity)
+                candidate_rows.setdefault(key, {}).setdefault(identity, row)
 
     index = {}
     ambiguous = set()
@@ -363,7 +368,7 @@ def build_epg_name_matching_indexes(epg_data):
     normalized_candidates = {}
     normalized_names_by_row = {}
     for row in epg_data:
-        identity = ('tvg_id', row['tvg_id']) if row.get('tvg_id') else ('id', row['id'])
+        identity = ('tvg_id', row['tvg_id'].casefold()) if row.get('tvg_id') else ('id', row['id'])
         normalized_names = list(dict.fromkeys(
             normalize_name(name)
             for name in names_by_row[id(row)]
@@ -372,9 +377,74 @@ def build_epg_name_matching_indexes(epg_data):
         normalized_names_by_row[id(row)] = normalized_names
         for normalized_name in normalized_names:
             normalized_candidates.setdefault(normalized_name, set()).add(identity)
+            normalized_rows.setdefault(normalized_name, {}).setdefault(identity, row)
+
+    target_exact_names = None
+    target_normalized_names = None
+    if channel_names is not None:
+        target_exact_names = {
+            _exact_name_key(name) for name in channel_names if _exact_name_key(name)
+        }
+        target_normalized_names = {
+            normalize_name(name) for name in channel_names if normalize_name(name)
+        }
+
+    from apps.epg.identity import candidate_identity_pairs, compare_epg_identity_pairs
+
+    comparison_groups = [
+        [*rows.values()]
+        for groups, target_names in (
+            (candidate_rows, target_exact_names),
+            (normalized_rows, target_normalized_names),
+        )
+        for key, rows in groups.items()
+        if len(rows) > 1
+        and (target_names is None or key in target_names)
+    ]
+    pairs_to_compare = candidate_identity_pairs(comparison_groups)
+    comparisons = {}
+    for offset in range(0, len(pairs_to_compare), 500):
+        comparisons.update(
+            compare_epg_identity_pairs(pairs_to_compare[offset:offset + 500])
+        )
+
+    def group_is_equivalent(rows):
+        identities = list(rows)
+        if len(identities) < 2 or len(identities) > 24:
+            return len(identities) < 2
+        for left_index, left_identity in enumerate(identities):
+            for right_identity in identities[left_index + 1:]:
+                left_row = rows[left_identity]
+                right_row = rows[right_identity]
+                pair = tuple(sorted((left_row['id'], right_row['id'])))
+                result = comparisons.get(pair) or {}
+                if result.get('status') not in {'same_identity', 'equivalent'}:
+                    return False
+        return True
+
+    for key, identities in candidates.items():
+        if (
+            len(identities) > 1
+            and (target_exact_names is None or key in target_exact_names)
+            and group_is_equivalent(candidate_rows[key])
+        ):
+            selected_identity = min(
+                identities,
+                key=lambda identity: (
+                    -preferred_rows[identity].get('epg_source_priority', 0),
+                    preferred_rows[identity].get('epg_source_id') or 0,
+                    preferred_rows[identity]['id'],
+                ),
+            )
+            index[key] = preferred_rows[selected_identity]
+            ambiguous.discard(key)
+
     ambiguous_normalized_names = {
         name for name, identities in normalized_candidates.items()
-        if len(identities) > 1
+        if len(identities) > 1 and (
+            (target_normalized_names is not None and name not in target_normalized_names)
+            or not group_is_equivalent(normalized_rows[name])
+        )
     }
     for row in epg_data:
         row['norm_names'] = [
@@ -390,27 +460,17 @@ def lookup_epg_by_exact_name(name):
     key = _exact_name_key(name)
     if not key:
         return False, None
-    candidates = {}
-    for values_row in _active_epg_lookup_queryset().iterator(chunk_size=500):
+    matching_rows = []
+    for values_row in _active_epg_lookup_queryset().order_by(
+        '-epg_source__priority', 'epg_source_id', 'id'
+    ).iterator(chunk_size=500):
         row = _row_from_epg_values(values_row)
         if any(_exact_name_key(epg_name) == key for epg_name in _row_names(row)):
-            identity = ('tvg_id', row['tvg_id']) if row.get('tvg_id') else ('id', row['id'])
-            candidates.setdefault(identity, row)
-    if not candidates:
+            matching_rows.append(row)
+    if not matching_rows:
         return False, None
-    if len(candidates) > 1:
-        return True, None
-    identity, row = next(iter(candidates.items()))
-    if identity[0] == 'tvg_id':
-        preferred_values = (
-            _active_epg_lookup_queryset()
-            .filter(tvg_id__iexact=row['original_tvg_id'])
-            .order_by('-epg_source__priority', 'id')
-            .first()
-        )
-        if preferred_values:
-            row = _row_from_epg_values(preferred_values)
-    return True, row
+    name_index, _ambiguous_names = build_epg_name_matching_indexes(matching_rows, [name])
+    return True, name_index.get(key)
 
 
 def build_epg_tvg_id_index(epg_data):
@@ -607,45 +667,16 @@ def fuzzy_scan_epg_list(chan_norm, epg_data, region_code=None, candidate_limit=M
 
 def stream_fuzzy_epg_scan(chan_norm, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT):
     """Stream fuzzy scan over active EPG entries (single-channel matching)."""
-
-    name_identities = {}
-    normalized_identities = {}
-    for values_row in _active_epg_lookup_queryset().iterator(chunk_size=500):
-        row = _row_from_epg_values(values_row)
-        identity = ('tvg_id', row['tvg_id']) if row.get('tvg_id') else ('id', row['id'])
-        for name in _row_names(row):
-            name_identities.setdefault(_exact_name_key(name), set()).add(identity)
-            normalized_name = normalize_name(name)
-            if normalized_name:
-                normalized_identities.setdefault(normalized_name, set()).add(identity)
-    ambiguous_names = {
-        key for key, identities in name_identities.items() if len(identities) > 1
-    }
-    ambiguous_normalized_names = {
-        key for key, identities in normalized_identities.items() if len(identities) > 1
-    }
+    epg_data, _tvg_id_index = build_epg_matching_catalog()
+    _exact_index, ambiguous_normalized_names = build_epg_name_matching_indexes(
+        epg_data, [chan_norm]
+    )
     if chan_norm in ambiguous_normalized_names:
         logger.info("Skipping ambiguous normalized EPG name %r", chan_norm)
         return 0, None, [], 0
 
-    def row_iterator():
-        for values_row in _active_epg_fuzzy_queryset().iterator(chunk_size=500):
-            row = _row_from_epg_values(values_row)
-            safe_names = []
-            for name in _row_names(row):
-                normalized_name = normalize_name(name)
-                if (
-                    normalized_name
-                    and normalized_name not in ambiguous_normalized_names
-                    and _exact_name_key(name) not in ambiguous_names
-                ):
-                    safe_names.append(normalized_name)
-            row['norm_names'] = list(dict.fromkeys(safe_names))
-            row['norm_name'] = normalize_name(row['name'])
-            yield row
-
     logger.debug(f"Fuzzy matching '{chan_norm}' against EPG entries...")
-    return _fuzzy_scan_core(chan_norm, row_iterator(), region_code, candidate_limit)
+    return _fuzzy_scan_core(chan_norm, epg_data, region_code, candidate_limit)
 
 
 def _get_epg_match_thresholds(is_bulk_matching):
@@ -840,7 +871,10 @@ def match_channels_to_epg(
     is_bulk_matching = len(channels_data) > 1
     ml_state = {}
     epg_by_tvg_id = epg_tvg_id_index if epg_tvg_id_index is not None else build_epg_tvg_id_index(epg_data)
-    epg_by_exact_name, ambiguous_normalized_names = build_epg_name_matching_indexes(epg_data)
+    epg_by_exact_name, ambiguous_normalized_names = build_epg_name_matching_indexes(
+        epg_data,
+        [name for chan in channels_data for name in (chan.get('name'), chan.get('norm_chan'))],
+    )
 
     if is_bulk_matching:
         logger.info(f"Using conservative thresholds for bulk matching ({total_channels} channels)")

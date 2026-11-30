@@ -8,7 +8,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from apps.channels.models import Channel
-from apps.epg.models import EPGSource, EPGData, ProgramData
+from apps.epg.models import EPGSource, EPGData, ProgramData, EPGProgramSignature
 from apps.epg.tasks import (
     parse_programs_for_source,
     _flush_epg_program_staging_batch,
@@ -113,6 +113,25 @@ class ParseProgramsForSourceTests(TestCase):
                 msg=f'expected programmes for {epg.tvg_id}',
             )
         self.assertFalse(ProgramData.objects.filter(epg=self.unmapped_epg).exists())
+        self.assertTrue(EPGProgramSignature.objects.filter(epg=self.unmapped_epg).exists())
+
+    @patch('apps.epg.tasks.log_system_event')
+    @patch('apps.epg.tasks.send_epg_update')
+    def test_parses_signatures_without_persisting_programs_when_no_epg_rows_are_mapped(
+        self, _send_update, _log_event,
+    ):
+        Channel.objects.filter(epg_data=self.mapped_epg).delete()
+        self._configure_source_file(
+            _programme_xml('mapped.channel', 'Unassigned Show', self.start, self.stop)
+            + _programme_xml('unmapped.channel', 'Another Unassigned Show', self.start, self.stop)
+        )
+
+        result = parse_programs_for_source(self.source)
+
+        self.assertTrue(result)
+        self.assertFalse(ProgramData.objects.exists())
+        self.assertTrue(EPGProgramSignature.objects.filter(epg=self.mapped_epg).exists())
+        self.assertTrue(EPGProgramSignature.objects.filter(epg=self.unmapped_epg).exists())
 
     @patch('apps.epg.tasks.log_system_event')
     @patch('apps.epg.tasks.send_epg_update')
@@ -427,6 +446,13 @@ class ParseProgramsForSourceTests(TestCase):
             title='Keep Me',
             tvg_id=self.mapped_epg.tvg_id,
         )
+        existing_signature = EPGProgramSignature.objects.create(
+            epg=self.mapped_epg,
+            window_start=timezone.now(),
+            fingerprint='d' * 64,
+            program_count=2,
+            coverage_bitmap='f' * 36,
+        )
 
         self._configure_source_file(
             _programme_xml('mapped.channel', 'Replacement', self.start, self.stop)
@@ -446,6 +472,8 @@ class ParseProgramsForSourceTests(TestCase):
             ProgramData.objects.get(epg=self.mapped_epg).title,
             'Keep Me',
         )
+        existing_signature.refresh_from_db()
+        self.assertEqual(existing_signature.fingerprint, 'd' * 64)
 
     @patch('apps.epg.tasks.log_system_event')
     @patch('apps.epg.tasks.send_epg_update')
