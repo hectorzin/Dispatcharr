@@ -648,6 +648,74 @@ class CoreSettingsSerializerDvrTest(TestCase):
         self.assertEqual(obj.value.get("series_rules"), [])
 
 
+class EPGMatchProfileSettingsTests(TestCase):
+    from core.serializers import CoreSettingsSerializer
+
+    def setUp(self):
+        CoreSettings.objects.filter(key=EPG_SETTINGS_KEY).delete()
+
+    def test_existing_installations_receive_legacy_manual_and_conservative_auto_defaults(self):
+        from core.epg_match_profiles import PROFILE_DEFAULTS
+
+        self.assertEqual(CoreSettings.get_epg_match_profile("manual_bulk"), PROFILE_DEFAULTS["manual_bulk"])
+        self.assertEqual(CoreSettings.get_epg_match_profile("manual_individual"), PROFILE_DEFAULTS["manual_individual"])
+        self.assertEqual(CoreSettings.get_epg_match_profile("automatic"), PROFILE_DEFAULTS["automatic"])
+
+    def test_profile_values_persist_and_are_recovered(self):
+        from core.epg_match_profiles import profile_setting_key
+
+        obj, _ = CoreSettings.objects.get_or_create(
+            key=EPG_SETTINGS_KEY, defaults={"name": "EPG Settings", "value": {}}
+        )
+        value = {**obj.value, profile_setting_key("automatic", "fuzzy_high_confidence"): 99,
+                 profile_setting_key("automatic", "ml_high_confidence"): 0.9,
+                 profile_setting_key("automatic", "ml_last_resort"): 0.9}
+        serializer = self.CoreSettingsSerializer(obj, data={"value": value}, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        self.assertEqual(CoreSettings.get_epg_match_profile("automatic")["fuzzy_high_confidence"], 99)
+        self.assertEqual(CoreSettings.get_epg_match_profile("automatic")["ml_high_confidence"], 0.9)
+
+    def test_profile_thresholds_and_switches_are_independent(self):
+        from core.epg_match_profiles import profile_setting_key
+
+        obj, _ = CoreSettings.objects.get_or_create(
+            key=EPG_SETTINGS_KEY, defaults={"name": "EPG Settings", "value": {}}
+        )
+        value = dict(obj.value)
+        value.update({
+            profile_setting_key("manual_bulk", "fuzzy_enabled"): False,
+            profile_setting_key("manual_bulk", "ml_enabled"): True,
+            profile_setting_key("manual_bulk", "fuzzy_high_confidence"): 93,
+            profile_setting_key("automatic", "fuzzy_enabled"): True,
+            profile_setting_key("automatic", "ml_enabled"): False,
+        })
+        serializer = self.CoreSettingsSerializer(obj, data={"value": value}, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        manual = CoreSettings.get_epg_match_profile("manual_bulk")
+        automatic = CoreSettings.get_epg_match_profile("automatic")
+        individual = CoreSettings.get_epg_match_profile("manual_individual")
+        self.assertEqual((manual["fuzzy_enabled"], manual["ml_enabled"], manual["fuzzy_high_confidence"]), (False, True, 93))
+        self.assertEqual((automatic["fuzzy_enabled"], automatic["ml_enabled"]), (True, False))
+        self.assertEqual(individual["fuzzy_high_confidence"], 85)
+
+    def test_rejects_out_of_range_and_incoherent_thresholds(self):
+        from core.epg_match_profiles import profile_setting_key
+
+        obj, _ = CoreSettings.objects.get_or_create(
+            key=EPG_SETTINGS_KEY, defaults={"name": "EPG Settings", "value": {}}
+        )
+        for field, invalid in (("ml_high_confidence", 1.1), ("fuzzy_skip_ml", 99)):
+            value = dict(obj.value)
+            value[profile_setting_key("automatic", field)] = invalid
+            if field == "fuzzy_skip_ml":
+                value[profile_setting_key("automatic", "fuzzy_high_confidence")] = 98
+            serializer = self.CoreSettingsSerializer(obj, data={"value": value}, partial=True)
+            self.assertFalse(serializer.is_valid())
+
+
 class EpgIgnoreListsTest(TestCase):
     """Verify EPG ignore list getters handle corrupted stored data."""
 

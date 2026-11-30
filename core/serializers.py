@@ -138,6 +138,13 @@ class CoreSettingsSerializer(serializers.ModelSerializer):
             if not proxy_serializer.is_valid():
                 raise serializers.ValidationError({"value": proxy_serializer.errors})
             attrs["value"] = proxy_serializer.validated_data
+        if key == EPG_SETTINGS_KEY and isinstance(attrs.get("value"), dict):
+            from core.epg_match_profiles import validate_profile_settings
+
+            try:
+                validate_profile_settings(attrs["value"])
+            except ValueError as exc:
+                raise serializers.ValidationError({"value": str(exc)}) from exc
         return attrs
 
     def create(self, validated_data):

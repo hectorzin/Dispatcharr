@@ -16,13 +16,17 @@ vi.mock('../../../../utils/pages/SettingsUtils.js', async (importOriginal) => ({
 
 vi.mock('@mantine/core', () => ({
   Alert: ({ title }) => <div data-testid="alert">{title}</div>,
-  Button: ({ children, type, disabled }) => (
-    <button type={type || 'button'} disabled={disabled}>
+  Button: ({ children, type, disabled, onClick }) => (
+    <button type={type || 'button'} disabled={disabled} onClick={onClick}>
       {children}
     </button>
   ),
   Flex: ({ children }) => <div>{children}</div>,
   Stack: ({ children }) => <div>{children}</div>,
+  Text: ({ children }) => <div>{children}</div>,
+  Checkbox: ({ label, checked, onChange }) => (
+    <label>{label}<input type="checkbox" aria-label={label} checked={checked || false} onChange={onChange} /></label>
+  ),
   NumberInput: ({ label, value, onChange, error }) => (
     <label>
       {label}
@@ -67,6 +71,49 @@ describe('EpgSettingsForm', () => {
     expect(field('Maximum guide history (days)').value).toBe('30');
     expect(field('Default days back').value).toBe('0');
     expect(field('Default days forward').value).toBe('0');
+    expect(screen.getAllByLabelText('Fuzzy high confidence').map((input) => input.value)).toEqual(['90', '85', '98']);
+    expect(screen.getAllByLabelText('ML high confidence').map((input) => input.value)).toEqual(['75', '65', '95']);
+    expect(screen.getAllByLabelText('Fuzzy minimum for ML last resort').map((input) => input.value)).toEqual(['50', '20', '95']);
+  });
+
+  it('shows the conservative unattended profile in percentage units', () => {
+    setStore({});
+    render(<EpgSettingsForm active />);
+    const scores = screen.getAllByLabelText('ML high confidence');
+    expect(scores.map((input) => input.value)).toEqual(['75', '65', '95']);
+    expect(screen.getAllByLabelText('Enable Machine Learning').map((input) => input.checked)).toEqual([true, true, false]);
+  });
+
+  it('restores the original manual and conservative automatic defaults', () => {
+    setStore({});
+    render(<EpgSettingsForm active />);
+    fireEvent.change(screen.getAllByLabelText('Fuzzy high confidence')[0], {
+      target: { value: '40' },
+    });
+    fireEvent.click(screen.getByText('Restore default matching thresholds'));
+    expect(screen.getAllByLabelText('Fuzzy high confidence').map((input) => input.value)).toEqual(['90', '85', '98']);
+  });
+
+  it('stores ML percentage inputs as 0-to-1 scores', async () => {
+    const settings = storedSettings({
+      epg_match_automatic_ml_high_confidence: 0.95,
+      epg_match_automatic_ml_last_resort: 0.95,
+    });
+    setStore(settings);
+    render(<EpgSettingsForm active />);
+    fireEvent.change(screen.getAllByLabelText('ML high confidence')[2], {
+      target: { value: '94' },
+    });
+    fireEvent.change(screen.getAllByLabelText('ML last resort')[2], {
+      target: { value: '94' },
+    });
+    fireEvent.click(screen.getByText('Save'));
+
+    await waitFor(() => expect(saveGroupSettings).toHaveBeenCalledTimes(1));
+    expect(saveGroupSettings).toHaveBeenCalledWith(settings, 'epg_settings', {
+      epg_match_automatic_ml_high_confidence: 0.94,
+      epg_match_automatic_ml_last_resort: 0.94,
+    });
   });
 
   it('loads stored values, including a stored 0', () => {

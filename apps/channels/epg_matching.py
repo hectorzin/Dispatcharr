@@ -646,7 +646,34 @@ def get_preferred_region_code():
         return None
 
 
-def _fuzzy_scan_core(chan_norm, rows, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT):
+def _identity_markers(name):
+    """Find generic identity variants (numbers/years and short uppercase regions)."""
+    if not name:
+        return set()
+    markers = {f"n:{token}" for token in re.findall(r"(?<!\w)\d+(?!\w)", name)}
+    technical = {"HD", "SD", "UHD", "FHD", "TV", "EPG", "IPTV", "DVB", "4K", "8K"}
+    markers.update(
+        f"r:{token.lower()}"
+        for token in re.findall(r"(?<!\w)[A-Z]{2,3}(?!\w)", name)
+        if token not in technical
+    )
+    return markers
+
+
+def _unattended_variant_compatible(channel_name, row):
+    channel_markers = _identity_markers(channel_name)
+    candidate_names = [row.get("name", ""), *(row.get("alternative_names") or [])]
+    # A candidate is eligible if one of its listed identities carries the same
+    # distinguishing markers. Exact aliases are resolved before this fuzzy path.
+    for candidate_name in candidate_names:
+        candidate_markers = _identity_markers(candidate_name)
+        if channel_markers == candidate_markers:
+            return True
+    return False
+
+
+def _fuzzy_scan_core(chan_norm, rows, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT,
+                     candidate_filter=None):
     """
     Single-pass fuzzy scan: track best match and top-K candidates.
     Rows must already include norm_name when scanning an in-memory catalog.
@@ -659,6 +686,8 @@ def _fuzzy_scan_core(chan_norm, rows, region_code=None, candidate_limit=ML_CANDI
 
     for row in rows:
         if not _row_norm_names(row):
+            continue
+        if candidate_filter is not None and not candidate_filter(row):
             continue
 
         scanned += 1
@@ -689,13 +718,15 @@ def _fuzzy_scan_core(chan_norm, rows, region_code=None, candidate_limit=ML_CANDI
     return best_score, best_epg, [(score, row) for score, _, _, row in top_candidates], scanned
 
 
-def fuzzy_scan_epg_list(chan_norm, epg_data, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT):
+def fuzzy_scan_epg_list(chan_norm, epg_data, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT,
+                        candidate_filter=None):
     """Fuzzy scan over a pre-built in-memory EPG catalog (bulk matching)."""
     logger.debug(f"Fuzzy matching '{chan_norm}' against EPG entries...")
-    return _fuzzy_scan_core(chan_norm, epg_data, region_code, candidate_limit)
+    return _fuzzy_scan_core(chan_norm, epg_data, region_code, candidate_limit, candidate_filter)
 
 
-def stream_fuzzy_epg_scan(chan_norm, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT):
+def stream_fuzzy_epg_scan(chan_norm, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT,
+                          candidate_filter=None):
     """Stream fuzzy scan over active EPG entries (single-channel matching)."""
     epg_data, _tvg_id_index = build_epg_matching_catalog()
     _exact_index, ambiguous_normalized_names = build_epg_name_matching_indexes(
@@ -706,7 +737,7 @@ def stream_fuzzy_epg_scan(chan_norm, region_code=None, candidate_limit=ML_CANDID
         return 0, None, [], 0
 
     logger.debug(f"Fuzzy matching '{chan_norm}' against EPG entries...")
-    return _fuzzy_scan_core(chan_norm, epg_data, region_code, candidate_limit)
+    return _fuzzy_scan_core(chan_norm, epg_data, region_code, candidate_limit, candidate_filter)
 
 
 def _get_epg_match_thresholds(is_bulk_matching):
@@ -730,7 +761,7 @@ def _get_epg_match_thresholds(is_bulk_matching):
 
 
 def try_epg_name_match(chan, best_score, best_epg, top_candidates, is_bulk_matching,
-                       use_ml=True, ml_state=None):
+                       use_ml=True, ml_state=None, thresholds=None, use_fuzzy=True):
     """
     Apply fuzzy/ML thresholds to a channel's best fuzzy result.
     Returns the matched EPG row dict, or None.
@@ -738,7 +769,7 @@ def try_epg_name_match(chan, best_score, best_epg, top_candidates, is_bulk_match
     if not best_epg:
         return None
 
-    thresholds = _get_epg_match_thresholds(is_bulk_matching)
+    thresholds = thresholds or _get_epg_match_thresholds(is_bulk_matching)
     fuzzy_high = thresholds['FUZZY_HIGH_CONFIDENCE']
     fuzzy_skip_ml = thresholds['FUZZY_SKIP_ML']
     fuzzy_medium = thresholds['FUZZY_MEDIUM_CONFIDENCE']
@@ -746,14 +777,14 @@ def try_epg_name_match(chan, best_score, best_epg, top_candidates, is_bulk_match
     ml_last_resort = thresholds['ML_LAST_RESORT']
     fuzzy_last_resort_min = thresholds['FUZZY_LAST_RESORT_MIN']
 
-    if best_score >= fuzzy_high:
+    if use_fuzzy and best_score >= fuzzy_high:
         logger.info(
             f"Channel {chan['id']} '{chan['name']}' => matched tvg_id={best_epg['tvg_id']} "
             f"(score={best_score})"
         )
         return best_epg
 
-    if best_score >= fuzzy_skip_ml:
+    if use_fuzzy and best_score >= fuzzy_skip_ml:
         logger.info(
             f"Channel {chan['id']} '{chan['name']}' => matched tvg_id={best_epg['tvg_id']} "
             f"(fuzzy={best_score}, ML skipped)"
@@ -884,6 +915,7 @@ def match_channels_to_epg(
     use_ml=True,
     send_progress=True,
     epg_tvg_id_index=None,
+    match_profile=None,
 ):
     """
     Match channels to EPG rows using exact ID, fuzzy, and optional ML strategies.
@@ -899,6 +931,10 @@ def match_channels_to_epg(
         send_epg_matching_progress(total_channels, 0, stage="starting")
 
     is_bulk_matching = len(channels_data) > 1
+    profile = None
+    if match_profile:
+        profile = CoreSettings.get_epg_match_profile(match_profile)
+        use_ml = profile["ml_enabled"]
     ml_state = {}
     epg_by_tvg_id = epg_tvg_id_index if epg_tvg_id_index is not None else build_epg_tvg_id_index(epg_data)
     epg_by_exact_name, ambiguous_normalized_names = build_epg_name_matching_indexes(
@@ -988,8 +1024,15 @@ def match_channels_to_epg(
             logger.debug(f"Channel {chan['id']} '{chan['name']}' => empty after normalization, skipping")
             continue
 
+        variant_guard = match_profile == "automatic"
+        candidate_filter = (
+            (lambda row, name=chan.get("name", ""): _unattended_variant_compatible(name, row))
+            if variant_guard else None
+        )
+        if profile and not profile["fuzzy_enabled"] and not use_ml:
+            continue
         best_score, best_epg, top_candidates, _scanned = fuzzy_scan_epg_list(
-            chan["norm_chan"], epg_data, region_code
+            chan["norm_chan"], epg_data, region_code, candidate_filter=candidate_filter
         )
         if not best_epg:
             logger.debug(f"Channel {chan['id']} '{chan['name']}' => no EPG entries with valid norm_name found")
@@ -1003,6 +1046,11 @@ def match_channels_to_epg(
             is_bulk_matching,
             use_ml=use_ml,
             ml_state=ml_state,
+            thresholds=(
+                {key.upper(): value for key, value in profile.items() if not key.endswith("_enabled")}
+                if profile else None
+            ),
+            use_fuzzy=profile["fuzzy_enabled"] if profile else True,
         )
         if matched_epg:
             _record_epg_match(
@@ -1088,6 +1136,7 @@ def run_single_channel_epg_match(channel_id):
                 )
 
         if not matched_epg_row and not exact_name_ambiguous and channel_data["norm_chan"]:
+            profile = CoreSettings.get_epg_match_profile("manual_individual")
             best_score, best_epg, top_candidates, scanned = stream_fuzzy_epg_scan(
                 channel_data["norm_chan"], region_code
             )
@@ -1105,7 +1154,9 @@ def run_single_channel_epg_match(channel_id):
                     best_epg,
                     top_candidates,
                     is_bulk_matching=False,
-                    use_ml=True,
+                    use_ml=profile["ml_enabled"],
+                    thresholds={key.upper(): value for key, value in profile.items() if not key.endswith("_enabled")},
+                    use_fuzzy=profile["fuzzy_enabled"],
                 )
                 if matched_epg_row:
                     match_via = matched_epg_row["tvg_id"]

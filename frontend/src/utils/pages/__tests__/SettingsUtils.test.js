@@ -142,7 +142,7 @@ describe('SettingsUtils', () => {
 
     it('returns epg defaults when the group is missing', () => {
       const result = SettingsUtils.parseGroupSettings({}, 'epg_settings');
-      expect(result).toEqual({
+      expect(result).toMatchObject({
         epg_match_mode: 'default',
         epg_match_ignore_prefixes: [],
         epg_match_ignore_suffixes: [],

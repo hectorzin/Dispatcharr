@@ -264,10 +264,11 @@ _EPG_MATCH_PENDING_KEY = "epg_channel_match_pending"
 _EPG_MATCH_STATE_KEY = "epg_channel_match_state"
 _EPG_MATCH_FINISH_SCRIPT = """
 if redis.call('EXISTS', KEYS[2]) == 1 then
+    local requested_profile = redis.call('GET', KEYS[2])
     redis.call('DEL', KEYS[2])
     redis.call('SET', KEYS[3], 'queued', 'EX', ARGV[2])
     redis.call('EXPIRE', KEYS[1], ARGV[1])
-    return 1
+    return requested_profile
 end
 redis.call('DEL', KEYS[1])
 redis.call('DEL', KEYS[3])
@@ -296,7 +297,13 @@ def _finish_epg_match_coordination():
         1800,
     )
     if should_run_again:
-        match_epg_channels.apply_async(kwargs={"_match_lock_reserved": True})
+        if isinstance(should_run_again, bytes):
+            should_run_again = should_run_again.decode("ascii", errors="ignore")
+        # Older pending markers used "1" and were only written by refreshes.
+        match_epg_channels.apply_async(kwargs={
+            "_match_lock_reserved": True,
+            "_automatic": should_run_again in ("automatic", "1", 1),
+        })
 
 
 def request_epg_match_after_xmltv_refresh():
@@ -318,7 +325,7 @@ def request_epg_match_after_xmltv_refresh():
             try:
                 client.delete(_EPG_MATCH_PENDING_KEY)
                 client.set(_EPG_MATCH_STATE_KEY, "queued", ex=1800)
-                match_epg_channels.apply_async(kwargs={"_match_lock_reserved": True})
+                match_epg_channels.apply_async(kwargs={"_match_lock_reserved": True, "_automatic": True})
             except Exception:
                 client.delete(_EPG_MATCH_STATE_KEY)
                 release_task_lock(_EPG_MATCH_TASK_LOCK, _EPG_MATCH_TASK_LOCK_ID)
@@ -329,7 +336,7 @@ def request_epg_match_after_xmltv_refresh():
             # requires one coalesced follow-up.
             state = client.get(_EPG_MATCH_STATE_KEY)
             if state is None or _epg_match_is_running(state):
-                client.set(_EPG_MATCH_PENDING_KEY, "1", ex=14400)
+                client.set(_EPG_MATCH_PENDING_KEY, "automatic", ex=14400)
         return True
     except Exception:
         logger.exception("Could not queue post-import EPG matching")
@@ -337,7 +344,7 @@ def request_epg_match_after_xmltv_refresh():
 
 
 @shared_task
-def match_epg_channels(_match_lock_reserved=False):
+def match_epg_channels(_match_lock_reserved=False, _automatic=False):
     """
     Uses integrated EPG matching instead of external script.
     Provides the same functionality with better performance and maintainability.
@@ -363,7 +370,11 @@ def match_epg_channels(_match_lock_reserved=False):
                 if client is not None and (
                     state is None or _epg_match_is_running(state)
                 ):
-                    client.set(_EPG_MATCH_PENDING_KEY, "1", ex=1800)
+                    client.set(
+                        _EPG_MATCH_PENDING_KEY,
+                        "automatic" if _automatic else "manual",
+                        ex=1800,
+                    )
                     follow_up_requested = True
             except Exception:
                 logger.exception("Could not mark a follow-up EPG matching pass")
@@ -431,6 +442,11 @@ def match_epg_channels(_match_lock_reserved=False):
             use_ml=True,
             send_progress=True,
             epg_tvg_id_index=epg_tvg_id_index,
+            match_profile=(
+                "automatic" if _automatic else
+                "manual_bulk" if len(channels_data) > 1 else
+                "manual_individual"
+            ),
         )
         channels_to_update_dicts = result["channels_to_update"]
         matched_channels = result["matched_channels"]
@@ -570,6 +586,7 @@ def match_selected_channels_epg(channel_ids):
             use_ml=True,
             send_progress=True,
             epg_tvg_id_index=epg_tvg_id_index,
+            match_profile="manual_bulk" if len(channels_data) > 1 else "manual_individual",
         )
         channels_to_update_dicts = result["channels_to_update"]
         matched_channels = result["matched_channels"]

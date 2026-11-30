@@ -7,6 +7,7 @@ from apps.channels.epg_matching import (
     match_channels_to_epg,
     normalize_name,
     run_single_channel_epg_match,
+    _unattended_variant_compatible,
 )
 from apps.channels.models import Channel
 from apps.epg.models import EPGData, EPGSource
@@ -44,7 +45,7 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
         channel.update(overrides)
         return channel
 
-    def _match(self, channels, use_ml=False):
+    def _match(self, channels, use_ml=False, match_profile=None):
         catalog, tvg_index = build_epg_matching_catalog()
         return match_channels_to_epg(
             channels,
@@ -52,6 +53,7 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
             use_ml=use_ml,
             send_progress=False,
             epg_tvg_id_index=tvg_index,
+            match_profile=match_profile,
         )
 
     def test_multiple_iptv_channels_match_one_epg_by_exact_alias(self):
@@ -65,6 +67,51 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
             [self.epg.id, self.epg.id],
         )
         self.assertEqual(EPGData.objects.count(), 1)
+
+    def test_explicit_alias_resolves_even_with_conservative_automatic_profile(self):
+        from core.epg_match_profiles import profile_setting_key
+        from core.models import CoreSettings, EPG_SETTINGS_KEY
+
+        settings, _ = CoreSettings.objects.get_or_create(
+            key=EPG_SETTINGS_KEY, defaults={"name": "EPG Settings", "value": {}}
+        )
+        settings.value[profile_setting_key('automatic', 'fuzzy_enabled')] = False
+        settings.value[profile_setting_key('automatic', 'ml_enabled')] = False
+        settings.save()
+        result = self._match([self._channel(1, 'DAZN MOTO')], match_profile='automatic')
+        self.assertEqual(result['channels_to_update'][0]['epg_data_id'], self.epg.id)
+
+    def test_automatic_fuzzy_guard_rejects_number_year_and_territory_variants(self):
+        row = {'name': 'M+ Drama', 'alternative_names': [], 'norm_name': 'm drama', 'norm_names': ['m drama']}
+        self.assertFalse(_unattended_variant_compatible('M+ Drama 2', row))
+        self.assertFalse(_unattended_variant_compatible('Estrenos 2026', {'name': 'Estrenos 2025', 'alternative_names': []}))
+        self.assertFalse(_unattended_variant_compatible('News UK', {'name': 'News US', 'alternative_names': []}))
+        self.assertTrue(_unattended_variant_compatible('M+ Drama 2', {
+            'name': 'M+ Drama', 'alternative_names': ['M+ Drama 2 HD'],
+        }))
+
+    def test_production_false_positive_examples_are_not_accepted_automatically(self):
+        false_pairs = [
+            ('Prime Video 2', 'Premier 2 HD'),
+            ('M+ Atracos', 'ATOS TV'),
+            ('M+ Cine Histórico', 'M+ Estrenos'),
+            ('M+ Estrenos 2026', 'M+ Estrenos 2025'),
+            ('M+ Drama 2', 'M+ Drama'),
+            ('M+ Acción 2', 'M+ Acción'),
+            ('M+ Ciencia Ficción', 'Factoría de Ficción'),
+            ('M+ Bollywood', 'MBC Bollywood'),
+        ]
+        for index, (channel_name, epg_name) in enumerate(false_pairs, start=1):
+            candidate = EPGData.objects.create(
+                epg_source=self.source, tvg_id=f'candidate.{index}', name=epg_name,
+            )
+            result = self._match(
+                [self._channel(index, channel_name)], match_profile='automatic'
+            )
+            self.assertEqual(
+                result['channels_to_update'], [],
+                f'{channel_name!r} must not be assigned to {candidate.name!r}',
+            )
 
     @patch("apps.channels.tasks.cleanup_after_matching")
     @patch("core.utils.cleanup_memory")
@@ -83,7 +130,7 @@ class EPGDisplayNameAliasMatchingTests(TestCase):
         self.epg.save(update_fields=["alternative_names"])
         mock_redis.return_value.eval.return_value = 0
 
-        result = match_epg_channels.run(_match_lock_reserved=True)
+        result = match_epg_channels.run(_match_lock_reserved=True, _automatic=True)
 
         channel.refresh_from_db()
         self.assertIn("1 channel(s) updated", result)

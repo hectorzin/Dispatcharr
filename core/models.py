@@ -713,6 +713,15 @@ class CoreSettings(models.Model):
         })
 
     @classmethod
+    def get_epg_match_profile(cls, profile):
+        """Get one matcher profile, falling back cleanly for existing installs."""
+        from core.epg_match_profiles import PROFILE_DEFAULTS, profile_values
+
+        if profile not in PROFILE_DEFAULTS:
+            raise ValueError(f"Unknown EPG match profile: {profile}")
+        return profile_values(cls.get_epg_settings(), profile)
+
+    @classmethod
     def get_epg_history_policy(cls):
         """Past-history floor/ceiling and the default output windows.
 

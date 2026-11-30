@@ -44,7 +44,7 @@ class AutoEpgMatchTriggerTests(TestCase):
 
         acquire_lock.assert_called_once_with("match_epg_channels", "all")
         apply_async.assert_called_once_with(
-            kwargs={"_match_lock_reserved": True},
+            kwargs={"_match_lock_reserved": True, "_automatic": True},
         )
         get_client.return_value.set.assert_called_once_with(
             "epg_channel_match_state", "queued", ex=1800,
@@ -83,7 +83,7 @@ class AutoEpgMatchTriggerTests(TestCase):
             redis.set.call_args_list,
             [
                 call("epg_channel_match_state", "queued", ex=1800),
-                call("epg_channel_match_pending", "1", ex=14400),
+                call("epg_channel_match_pending", "automatic", ex=14400),
             ],
         )
         self.assertEqual(acquire_lock.call_count, 2)
@@ -119,6 +119,21 @@ class AutoEpgMatchTriggerTests(TestCase):
 
         _finish_epg_match_coordination()
 
-        apply_async.assert_called_once_with(kwargs={"_match_lock_reserved": True})
+        apply_async.assert_called_once_with(
+            kwargs={"_match_lock_reserved": True, "_automatic": True}
+        )
         redis.eval.assert_called_once()
+
+    @patch("apps.channels.tasks.match_epg_channels.apply_async")
+    @patch("apps.channels.tasks.RedisClient.get_client")
+    def test_manual_follow_up_keeps_the_manual_threshold_profile(self, get_client, apply_async):
+        redis = Mock()
+        redis.eval.return_value = "manual"
+        get_client.return_value = redis
+
+        _finish_epg_match_coordination()
+
+        apply_async.assert_called_once_with(kwargs={
+            "_match_lock_reserved": True, "_automatic": False,
+        })
 
