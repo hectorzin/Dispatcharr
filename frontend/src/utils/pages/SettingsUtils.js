@@ -46,6 +46,31 @@ const GROUP_CONFIG = {
       epg_history_max_days: { type: 'int', default: 30 },
       epg_default_prev_days: { type: 'int', default: 0 },
       epg_default_days: { type: 'int', default: 0 },
+      ...Object.fromEntries(
+        ['manual_bulk', 'manual_individual', 'automatic'].flatMap((profile) => {
+          const defaults = {
+            fuzzy_high_confidence: 90, fuzzy_skip_ml: 80,
+            fuzzy_medium_confidence: 70, ml_high_confidence: 75,
+            ml_last_resort: 65, fuzzy_last_resort_min: 50,
+            fuzzy_enabled: true, ml_enabled: true,
+          };
+          if (profile === 'manual_individual') Object.assign(defaults, {
+            fuzzy_high_confidence: 85, fuzzy_skip_ml: 75,
+            fuzzy_medium_confidence: 40, ml_high_confidence: 65,
+            ml_last_resort: 50, fuzzy_last_resort_min: 20,
+          });
+          if (profile === 'automatic') Object.assign(defaults, {
+            fuzzy_high_confidence: 98, fuzzy_skip_ml: 98,
+            fuzzy_medium_confidence: 95, ml_high_confidence: 95,
+            ml_last_resort: 95, fuzzy_last_resort_min: 95, ml_enabled: false,
+          });
+          return Object.entries(defaults).map(([field, value]) => {
+            const key = `epg_match_${profile}_${field}`;
+            const storedDefault = ['ml_high_confidence', 'ml_last_resort'].includes(field) ? value / 100 : value;
+            return [key, { type: typeof value === 'boolean' ? 'bool' : 'float', default: storedDefault }];
+          });
+        })
+      ),
     },
   },
   dvr_settings: {
@@ -126,6 +151,10 @@ const parseFieldValue = (def, rawValue) => {
       return toOptionalIdString(rawValue);
     case 'int':
       return toIntOr(rawValue, def.default ?? 0);
+    case 'float':
+      return rawValue == null || !Number.isFinite(Number(rawValue))
+        ? (def.default ?? 0)
+        : Number(rawValue);
     case 'bool':
       return toBool(rawValue, def.default ?? false);
     case 'array':
@@ -206,6 +235,10 @@ const coerceFieldValue = (groupKey, field, value) => {
 
   if (type === 'int' && value != null) {
     return typeof value === 'number' ? value : parseInt(value, 10);
+  }
+
+  if (type === 'float' && value != null) {
+    return Number(value);
   }
 
   if (type === 'bool' && value != null) {

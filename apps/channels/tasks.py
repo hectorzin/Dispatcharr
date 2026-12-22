@@ -31,7 +31,12 @@ from apps.channels.epg_matching import (
 from apps.channels.models import Channel
 from apps.epg.models import EPGData
 from core.models import CoreSettings
-from core.utils import acquire_task_lock, release_task_lock
+from core.utils import (
+    RedisClient,
+    TaskLockRenewer,
+    acquire_task_lock,
+    release_task_lock,
+)
 
 from django.db import (
     DataError,
@@ -68,7 +73,7 @@ _URL_CACHE_TTL = 300  # seconds
 
 
 def _validate_url(url, timeout=4):
-    """Validate that an HTTP(S) URL is reachable via HEAD request.
+    """Validate that an HTTP(S) URL is reachable via a restricted request.
     Returns True for non-HTTP URLs (skip validation) or 2xx/3xx responses.
     Results are cached per-worker for 5 minutes to avoid redundant requests
     when multiple recordings reference the same dead URL.
@@ -84,15 +89,19 @@ def _validate_url(url, timeout=4):
         return cached[0]
 
     try:
-        resp = requests.head(url, timeout=timeout, allow_redirects=True)
-        if resp.status_code == 405:
-            # Server doesn't support HEAD; fall back to ranged GET
-            resp = requests.get(
-                url, timeout=timeout, allow_redirects=True,
-                headers={"Range": "bytes=0-0"}, stream=True,
-            )
-            resp.close()
-        result = resp.status_code < 400
+        from core.http_security import get_with_validated_redirects
+
+        with get_with_validated_redirects(
+            url, timeout=timeout, method="HEAD", allow_private=True,
+        ) as resp:
+            status_code = resp.status_code
+        if status_code == 405:
+            with get_with_validated_redirects(
+                url, timeout=timeout, headers={"Range": "bytes=0-0"},
+                stream=True, allow_private=True,
+            ) as resp:
+                status_code = resp.status_code
+        result = status_code < 400
     except Exception:
         result = False
 
@@ -249,12 +258,142 @@ def validate_logo_url(logo_url, max_length=2000, context=None):
         return None
     return logo_url
 
+_EPG_MATCH_TASK_LOCK = "match_epg_channels"
+_EPG_MATCH_TASK_LOCK_ID = "all"
+_EPG_MATCH_PENDING_KEY = "epg_channel_match_pending"
+_EPG_MATCH_STATE_KEY = "epg_channel_match_state"
+_EPG_MATCH_FINISH_SCRIPT = """
+if redis.call('EXISTS', KEYS[2]) == 1 then
+    local requested_profile = redis.call('GET', KEYS[2])
+    redis.call('DEL', KEYS[2])
+    redis.call('SET', KEYS[3], 'queued', 'EX', ARGV[2])
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+    return requested_profile
+end
+redis.call('DEL', KEYS[1])
+redis.call('DEL', KEYS[3])
+return 0
+"""
+
+
+def _epg_match_is_running(state):
+    if isinstance(state, bytes):
+        state = state.decode("ascii", errors="ignore")
+    return state == "running"
+
+
+def _finish_epg_match_coordination():
+    client = RedisClient.get_client()
+    if client is None:
+        release_task_lock(_EPG_MATCH_TASK_LOCK, _EPG_MATCH_TASK_LOCK_ID)
+        return
+    should_run_again = client.eval(
+        _EPG_MATCH_FINISH_SCRIPT,
+        3,
+        f"task_lock_{_EPG_MATCH_TASK_LOCK}_{_EPG_MATCH_TASK_LOCK_ID}",
+        _EPG_MATCH_PENDING_KEY,
+        _EPG_MATCH_STATE_KEY,
+        300,
+        1800,
+    )
+    if should_run_again:
+        if isinstance(should_run_again, bytes):
+            should_run_again = should_run_again.decode("ascii", errors="ignore")
+        # Older pending markers used "1" and were only written by refreshes.
+        match_epg_channels.apply_async(kwargs={
+            "_match_lock_reserved": True,
+            "_automatic": should_run_again in ("automatic", "1", 1),
+        })
+
+
+def request_epg_match_after_xmltv_refresh():
+    """Queue one global match, coalescing refreshes while it is queued/running."""
+    if not Channel.objects.filter(
+        epg_data__isnull=True,
+        override__epg_data__isnull=True,
+    ).exists():
+        logger.info("Skipping post-import EPG matching: no channels are pending")
+        return False
+
+    client = RedisClient.get_client()
+    if client is None:
+        logger.warning("Skipping post-import EPG matching: Redis is unavailable")
+        return False
+
+    try:
+        if acquire_task_lock(_EPG_MATCH_TASK_LOCK, _EPG_MATCH_TASK_LOCK_ID):
+            try:
+                client.delete(_EPG_MATCH_PENDING_KEY)
+                client.set(_EPG_MATCH_STATE_KEY, "queued", ex=1800)
+                match_epg_channels.apply_async(kwargs={"_match_lock_reserved": True, "_automatic": True})
+            except Exception:
+                client.delete(_EPG_MATCH_STATE_KEY)
+                release_task_lock(_EPG_MATCH_TASK_LOCK, _EPG_MATCH_TASK_LOCK_ID)
+                raise
+        else:
+            # A queued pass has not read the catalogue yet, so it will include
+            # this import. Only an import completed during an active pass
+            # requires one coalesced follow-up.
+            state = client.get(_EPG_MATCH_STATE_KEY)
+            if state is None or _epg_match_is_running(state):
+                client.set(_EPG_MATCH_PENDING_KEY, "automatic", ex=14400)
+        return True
+    except Exception:
+        logger.exception("Could not queue post-import EPG matching")
+        return False
+
+
 @shared_task
-def match_epg_channels():
+def match_epg_channels(_match_lock_reserved=False, _automatic=False):
     """
     Uses integrated EPG matching instead of external script.
     Provides the same functionality with better performance and maintainability.
     """
+    lock_acquired = bool(_match_lock_reserved)
+    if not lock_acquired:
+        lock_error = False
+        try:
+            lock_acquired = acquire_task_lock(
+                _EPG_MATCH_TASK_LOCK, _EPG_MATCH_TASK_LOCK_ID,
+            )
+        except Exception:
+            # Preserve manual Auto-Match availability if Redis is temporarily
+            # unavailable; automatic refresh requests are skipped in that case.
+            logger.exception("Could not acquire the global EPG matching lock; proceeding unlocked")
+            lock_error = True
+            lock_acquired = False
+        if not lock_acquired and not lock_error:
+            follow_up_requested = False
+            try:
+                client = RedisClient.get_client()
+                state = client.get(_EPG_MATCH_STATE_KEY) if client is not None else None
+                if client is not None and (
+                    state is None or _epg_match_is_running(state)
+                ):
+                    client.set(
+                        _EPG_MATCH_PENDING_KEY,
+                        "automatic" if _automatic else "manual",
+                        ex=1800,
+                    )
+                    follow_up_requested = True
+            except Exception:
+                logger.exception("Could not mark a follow-up EPG matching pass")
+            if follow_up_requested:
+                logger.info("EPG matching is already running; queued one follow-up pass")
+            else:
+                logger.info("EPG matching is already queued; skipping duplicate task")
+            return "EPG matching already running."
+
+    lock_renewer = None
+    if lock_acquired:
+        lock_renewer = TaskLockRenewer(_EPG_MATCH_TASK_LOCK, _EPG_MATCH_TASK_LOCK_ID)
+        lock_renewer.start()
+        try:
+            client = RedisClient.get_client()
+            if client is not None:
+                client.set(_EPG_MATCH_STATE_KEY, "running", ex=14400)
+        except Exception:
+            logger.exception("Could not mark global EPG matching as running")
     try:
         logger.info("Starting integrated EPG matching...")
 
@@ -266,7 +405,10 @@ def match_epg_channels():
             region_code = None
 
         # Get channels that don't have EPG data assigned
-        channels_without_epg = Channel.objects.filter(epg_data__isnull=True)
+        channels_without_epg = Channel.objects.filter(
+            epg_data__isnull=True,
+            override__epg_data__isnull=True,
+        )
         logger.info(f"Found {channels_without_epg.count()} channels without EPG data")
 
         channels_data = []
@@ -285,6 +427,10 @@ def match_epg_channels():
                 "current_epg_data_id": channel.epg_data_id,
             })
 
+        if not channels_data and _match_lock_reserved:
+            logger.info("Skipping integrated EPG matching: no channels are pending")
+            return "No channels without EPG data."
+
         epg_data, epg_tvg_id_index = build_epg_matching_catalog()
         logger.info(f"Processing {len(channels_data)} channels against {len(epg_data)} EPG entries (from active sources only)")
 
@@ -296,12 +442,19 @@ def match_epg_channels():
             use_ml=True,
             send_progress=True,
             epg_tvg_id_index=epg_tvg_id_index,
+            match_profile=(
+                "automatic" if _automatic else
+                "manual_bulk" if len(channels_data) > 1 else
+                "manual_individual"
+            ),
         )
         channels_to_update_dicts = result["channels_to_update"]
         matched_channels = result["matched_channels"]
         unchanged_channels = result.get("unchanged_channels", [])
 
-        changed_associations = apply_matched_epg_to_channels(channels_to_update_dicts)
+        changed_associations = apply_matched_epg_to_channels(
+            channels_to_update_dicts, only_if_unassigned=True,
+        )
 
         channels_updated = len(changed_associations)
         if channels_updated:
@@ -348,9 +501,23 @@ def match_epg_channels():
         )
 
     finally:
-        cleanup_after_matching()
-        from core.utils import cleanup_memory
-        cleanup_memory(log_usage=True, force_collection=True)
+        try:
+            cleanup_after_matching()
+        except Exception:
+            logger.exception("EPG matching cleanup failed")
+        try:
+            from core.utils import cleanup_memory
+            cleanup_memory(log_usage=True, force_collection=True)
+        except Exception:
+            logger.exception("EPG matching memory cleanup failed")
+        if lock_renewer is not None:
+            lock_renewer.stop()
+        if lock_acquired:
+            try:
+                _finish_epg_match_coordination()
+            except Exception:
+                logger.exception("Could not finalize global EPG matching coordination")
+                release_task_lock(_EPG_MATCH_TASK_LOCK, _EPG_MATCH_TASK_LOCK_ID)
 
 
 @shared_task
@@ -419,6 +586,7 @@ def match_selected_channels_epg(channel_ids):
             use_ml=True,
             send_progress=True,
             epg_tvg_id_index=epg_tvg_id_index,
+            match_profile="manual_bulk" if len(channels_data) > 1 else "manual_individual",
         )
         channels_to_update_dicts = result["channels_to_update"]
         matched_channels = result["matched_channels"]

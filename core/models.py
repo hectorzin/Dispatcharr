@@ -713,6 +713,15 @@ class CoreSettings(models.Model):
         })
 
     @classmethod
+    def get_epg_match_profile(cls, profile):
+        """Get one matcher profile, falling back cleanly for existing installs."""
+        from core.epg_match_profiles import PROFILE_DEFAULTS, profile_values
+
+        if profile not in PROFILE_DEFAULTS:
+            raise ValueError(f"Unknown EPG match profile: {profile}")
+        return profile_values(cls.get_epg_settings(), profile)
+
+    @classmethod
     def get_epg_history_policy(cls):
         """Past-history floor/ceiling and the default output windows.
 
@@ -853,11 +862,14 @@ class CoreSettings(models.Model):
         return cls._get_group(PROXY_SETTINGS_KEY, {
             "buffering_timeout": 15,
             "buffering_speed": 1.0,
+            "experimental_ingest_buffer": True,
             "redis_chunk_ttl": 60,
             "channel_shutdown_delay": 0,
             "channel_init_grace_period": 60,
             "channel_client_wait_period": 5,
-            "new_client_behind_seconds": 5,
+            "new_client_behind_seconds": 6,
+            "init_min_buffer_seconds": 2,
+            "init_buffer_max_wait_seconds": 3,
             "stream_startup_timeout": 8,
             "connection_timeout": 10,
             "validate_redirect_urls": True,

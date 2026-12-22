@@ -9,7 +9,7 @@ class BaseConfig:
     MAX_RETRIES = 3
     STREAM_RETRY_TIMEOUT = 3
     RETRY_WINDOW_SECONDS = 1800  # Reset retry counter after this long without a failure
-    STABLE_CONNECTION_THRESHOLD = 30  # Seconds of uptime before switch rotation state resets
+    STABLE_CONNECTION_THRESHOLD = 1800  # Seconds of uptime before switch rotation state resets
     RETRY_WAIT_INTERVAL = 0.5  # seconds to wait between retries
     # Fallback when proxy_settings is unavailable. Prefer get_connection_timeout().
     CONNECTION_TIMEOUT = 10

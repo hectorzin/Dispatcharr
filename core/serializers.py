@@ -1,5 +1,4 @@
 # core/serializers.py
-import json
 import ipaddress
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -139,6 +138,13 @@ class CoreSettingsSerializer(serializers.ModelSerializer):
             if not proxy_serializer.is_valid():
                 raise serializers.ValidationError({"value": proxy_serializer.errors})
             attrs["value"] = proxy_serializer.validated_data
+        if key == EPG_SETTINGS_KEY and isinstance(attrs.get("value"), dict):
+            from core.epg_match_profiles import validate_profile_settings
+
+            try:
+                validate_profile_settings(attrs["value"])
+            except ValueError as exc:
+                raise serializers.ValidationError({"value": str(exc)}) from exc
         return attrs
 
     def create(self, validated_data):
@@ -235,11 +241,14 @@ class ProxySettingsSerializer(serializers.Serializer):
     """Serializer for proxy settings stored as JSON in CoreSettings"""
     buffering_timeout = serializers.IntegerField(min_value=0, max_value=300)
     buffering_speed = serializers.FloatField(min_value=0.1, max_value=10.0)
+    experimental_ingest_buffer = serializers.BooleanField(required=False, default=True)
     redis_chunk_ttl = serializers.IntegerField(min_value=10, max_value=3600)
     channel_shutdown_delay = serializers.IntegerField(min_value=0, max_value=300)
     channel_init_grace_period = serializers.IntegerField(min_value=0, max_value=300)
-    channel_client_wait_period = serializers.IntegerField(min_value=0, max_value=300, required=False, default=5)
-    new_client_behind_seconds = serializers.IntegerField(min_value=0, max_value=120, required=False, default=5)
+    channel_client_wait_period = serializers.IntegerField(min_value=0, max_value=300, required=False, default=6)
+    new_client_behind_seconds = serializers.IntegerField(min_value=0, max_value=120, required=False, default=6)
+    init_min_buffer_seconds = serializers.IntegerField(min_value=0, max_value=120, required=False, default=2)
+    init_buffer_max_wait_seconds = serializers.IntegerField(min_value=0, max_value=120, required=False, default=3)
     stream_startup_timeout = serializers.IntegerField(min_value=1, max_value=120, required=False, default=8)
     connection_timeout = serializers.IntegerField(min_value=1, max_value=120, required=False, default=10)
     validate_redirect_urls = serializers.BooleanField(required=False, default=True)
