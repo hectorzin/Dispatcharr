@@ -209,11 +209,20 @@ def send_single_channel_epg_match_result(channel_id, matched, message, channel=N
         logger.warning(f"Failed to send single channel EPG match result: {e}")
 
 
+def _row_norm_names(row):
+    """Return normalized primary/alternative names prepared for this match."""
+    names = row.get('norm_names')
+    if names is None:
+        names = [row.get('norm_name')]
+    return [name for name in names if name]
+
+
 def _compute_fuzzy_score(chan_norm, row, region_code=None):
     """Compute fuzzy match score with optional region bonus/penalty."""
-    if not row.get("norm_name"):
+    norm_names = _row_norm_names(row)
+    if not norm_names:
         return 0
-    base_score = fuzz.ratio(chan_norm, row["norm_name"])
+    base_score = max(fuzz.ratio(chan_norm, name) for name in norm_names)
     bonus = 0
     if region_code and row.get("tvg_id"):
         combined_text = row["tvg_id"].lower() + " " + row["name"].lower()
@@ -267,7 +276,10 @@ def _active_epg_lookup_queryset():
     return (
         EPGData.objects
         .filter(epg_source__is_active=True)
-        .values('id', 'tvg_id', 'name', 'epg_source_id', 'epg_source__priority')
+        .values(
+            'id', 'tvg_id', 'name', 'alternative_names',
+            'epg_source_id', 'epg_source__priority',
+        )
     )
 
 
@@ -288,6 +300,7 @@ def _row_from_epg_values(values_row):
         'tvg_id': normalized_tvg_id,
         'original_tvg_id': tvg_id,
         'name': values_row['name'],
+        'alternative_names': values_row.get('alternative_names') or [],
         'epg_source_id': values_row['epg_source_id'],
         'epg_source_priority': values_row.get('epg_source__priority') or 0,
     }
@@ -312,12 +325,199 @@ def build_epg_matching_catalog():
     per tvg_id after sorting by source priority, then oldest entry.
     """
     epg_data = []
-    for values_row in _active_epg_fuzzy_queryset().iterator(chunk_size=500):
+    for values_row in _active_epg_fuzzy_queryset().order_by(
+        '-epg_source__priority', 'epg_source_id', 'id'
+    ).iterator(chunk_size=500):
         row = _row_from_epg_values(values_row)
         row['norm_name'] = normalize_name(row['name'])
         epg_data.append(row)
     epg_data.sort(key=lambda x: (-x['epg_source_priority'], x['id']))
     return epg_data, build_epg_tvg_id_index(epg_data)
+
+
+def _row_names(row):
+    """Return the primary EPG name followed by valid, unique alternatives."""
+    names = []
+    seen = set()
+    alternatives = row.get('alternative_names')
+    if not isinstance(alternatives, list):
+        alternatives = []
+    for name in [row.get('name'), *alternatives]:
+        if not isinstance(name, str):
+            continue
+        key = name.strip().casefold()
+        if key and key not in seen:
+            seen.add(key)
+            names.append(name.strip())
+    return names
+
+
+def _exact_name_key(name):
+    """Exact name comparison: case-insensitive, trimming outer whitespace only."""
+    return name.strip().casefold() if isinstance(name, str) else ''
+
+
+def build_epg_name_matching_indexes(epg_data, channel_names=None):
+    """Build exact and normalized name indexes.
+
+    Copies of the same TVG ID from different sources share one identity and the
+    highest priority/source/id row represents that identity. Exact names shared
+    by different TVG IDs resolve deterministically by the same ordering; the
+    historical identity comparison is reserved for normalized Fuzzy/ML
+    ambiguity checks. Returns the exact-name index and ambiguous normalized
+    names so callers can stop fallback before scanning any other candidate.
+    """
+    candidates = {}
+    names_by_row = {}
+    preferred_rows = {}
+    normalized_rows = {}
+    for row in epg_data:
+        names = _row_names(row)
+        names_by_row[id(row)] = names
+        identity = ('tvg_id', row['tvg_id'].casefold()) if row.get('tvg_id') else ('id', row['id'])
+        current_preferred = preferred_rows.get(identity)
+        if current_preferred is None or (
+            -row.get('epg_source_priority', 0),
+            row.get('epg_source_id') or 0,
+            row['id'],
+        ) < (
+            -current_preferred.get('epg_source_priority', 0),
+            current_preferred.get('epg_source_id') or 0,
+            current_preferred['id'],
+        ):
+            preferred_rows[identity] = row
+        for name in names:
+            key = _exact_name_key(name)
+            if key:
+                candidates.setdefault(key, set()).add(identity)
+
+    index = {}
+    for key, matches in candidates.items():
+        selected_identity = min(
+            matches,
+            key=lambda identity: (
+                -preferred_rows[identity].get('epg_source_priority', 0),
+                preferred_rows[identity].get('epg_source_id') or 0,
+                preferred_rows[identity]['id'],
+            ),
+        )
+        index[key] = preferred_rows[selected_identity]
+
+    # Identify normalized collisions across every name, including names that
+    # also have exact-name candidates. Normalization may remove "HD" and
+    # collapse distinct quality variants into one Fuzzy/ML candidate.
+    normalized_candidates = {}
+    normalized_names_by_row = {}
+    for row in epg_data:
+        identity = ('tvg_id', row['tvg_id'].casefold()) if row.get('tvg_id') else ('id', row['id'])
+        normalized_names = list(dict.fromkeys(
+            normalize_name(name)
+            for name in names_by_row[id(row)]
+            if normalize_name(name)
+        ))
+        normalized_names_by_row[id(row)] = normalized_names
+        for normalized_name in normalized_names:
+            normalized_candidates.setdefault(normalized_name, set()).add(identity)
+            normalized_rows.setdefault(normalized_name, {}).setdefault(identity, row)
+
+    target_exact_names = None
+    target_normalized_names = None
+    if channel_names is not None:
+        target_exact_names = {
+            _exact_name_key(name) for name in channel_names if _exact_name_key(name)
+        }
+        # A channel with a real exact-name candidate will resolve in the exact
+        # path, so it does not need historical identity comparisons merely to
+        # construct a fuzzy fallback guard. Approximate-only queries still do.
+        target_normalized_names = {
+            normalize_name(name)
+            for name in channel_names
+            if normalize_name(name) and _exact_name_key(name) not in candidates
+        }
+        for key in sorted(target_exact_names):
+            identities = candidates.get(key, ())
+            if len(identities) > 1:
+                selected_identity = min(
+                    identities,
+                    key=lambda identity: (
+                        -preferred_rows[identity].get('epg_source_priority', 0),
+                        preferred_rows[identity].get('epg_source_id') or 0,
+                        preferred_rows[identity]['id'],
+                    ),
+                )
+                selected = preferred_rows[selected_identity]
+                logger.info(
+                    "Resolved exact EPG name %r across %d identities to tvg_id=%r "
+                    "(priority=%s, source_id=%s, epg_id=%s)",
+                    key,
+                    len(identities),
+                    selected.get('original_tvg_id') or selected.get('tvg_id'),
+                    selected.get('epg_source_priority', 0),
+                    selected.get('epg_source_id'),
+                    selected['id'],
+                )
+
+    from apps.epg.identity import candidate_identity_pairs, compare_epg_identity_pairs
+
+    comparison_groups = [
+        [*rows.values()]
+        for key, rows in normalized_rows.items()
+        if len(rows) > 1
+        and (target_normalized_names is None or key in target_normalized_names)
+    ]
+    pairs_to_compare = candidate_identity_pairs(comparison_groups)
+    comparisons = {}
+    for offset in range(0, len(pairs_to_compare), 500):
+        comparisons.update(
+            compare_epg_identity_pairs(pairs_to_compare[offset:offset + 500])
+        )
+
+    def group_is_equivalent(rows):
+        identities = list(rows)
+        if len(identities) < 2 or len(identities) > 24:
+            return len(identities) < 2
+        for left_index, left_identity in enumerate(identities):
+            for right_identity in identities[left_index + 1:]:
+                left_row = rows[left_identity]
+                right_row = rows[right_identity]
+                pair = tuple(sorted((left_row['id'], right_row['id'])))
+                result = comparisons.get(pair) or {}
+                if result.get('status') not in {'same_identity', 'equivalent'}:
+                    return False
+        return True
+
+    ambiguous_normalized_names = {
+        name for name, identities in normalized_candidates.items()
+        if len(identities) > 1 and (
+            (target_normalized_names is not None and name not in target_normalized_names)
+            or not group_is_equivalent(normalized_rows[name])
+        )
+    }
+    for row in epg_data:
+        row['norm_names'] = [
+            name for name in normalized_names_by_row[id(row)]
+            if name not in ambiguous_normalized_names
+        ]
+        row['norm_name'] = normalize_name(row.get('name') or '')
+    return index, ambiguous_normalized_names
+
+
+def lookup_epg_by_exact_name(name):
+    """Stream active EPG rows to resolve an exact primary or alternative name."""
+    key = _exact_name_key(name)
+    if not key:
+        return False, None
+    matching_rows = []
+    for values_row in _active_epg_lookup_queryset().order_by(
+        '-epg_source__priority', 'epg_source_id', 'id'
+    ).iterator(chunk_size=500):
+        row = _row_from_epg_values(values_row)
+        if any(_exact_name_key(epg_name) == key for epg_name in _row_names(row)):
+            matching_rows.append(row)
+    if not matching_rows:
+        return False, None
+    name_index, _ambiguous_names = build_epg_name_matching_indexes(matching_rows, [name])
+    return True, name_index.get(key)
 
 
 def build_epg_tvg_id_index(epg_data):
@@ -393,13 +593,15 @@ def _record_epg_match(
     )
 
 
-def apply_matched_epg_to_channels(channels_to_update_dicts):
+def apply_matched_epg_to_channels(channels_to_update_dicts, *, only_if_unassigned=False):
     """
     Assign matched EPG rows to channels using two DB queries (channels + EPG).
 
     Skips channels that already have the matched EPG. Returns association dicts
     for channels whose epg_data assignment actually changed, and dispatches
-    program-parse tasks only for those new assignments.
+    program-parse tasks only for those new assignments. When only_if_unassigned
+    is true, both Channel.epg_data and its manual override must still be empty
+    in the final UPDATE.
     """
     from apps.channels.models import Channel
 
@@ -415,6 +617,7 @@ def apply_matched_epg_to_channels(channels_to_update_dicts):
 
     changed_associations = []
     channels_to_bulk = []
+    expected_epg_by_channel = {}
     for channel_obj in channels_list:
         epg_data_id = epg_mapping.get(channel_obj.id)
         if not epg_data_id:
@@ -435,16 +638,43 @@ def apply_matched_epg_to_channels(channels_to_update_dicts):
             continue
         epg_data_obj = epg_by_id.get(epg_data_id)
         if epg_data_obj:
+            if only_if_unassigned and channel_obj.epg_data_id is not None:
+                continue
             channel_obj.epg_data = epg_data_obj
             channels_to_bulk.append(channel_obj)
-            changed_associations.append(
-                {"channel_id": channel_obj.id, "epg_data_id": epg_data_id}
-            )
+            expected_epg_by_channel[channel_obj.id] = epg_data_id
         else:
             logger.error(f"EPG data {epg_data_id} not found for channel {channel_obj.id}")
 
     if channels_to_bulk:
-        Channel.objects.bulk_update(channels_to_bulk, ["epg_data"])
+        update_queryset = Channel.objects.filter(
+            id__in=[channel.id for channel in channels_to_bulk]
+        )
+        if only_if_unassigned:
+            # The channel may have been assigned after the matcher loaded it.
+            # Keep the NULL predicate in the UPDATE itself so a concurrent
+            # manual assignment always wins.
+            update_queryset = update_queryset.filter(
+                epg_data__isnull=True,
+                override__epg_data__isnull=True,
+            )
+        update_queryset.bulk_update(channels_to_bulk, ["epg_data"])
+
+        if only_if_unassigned:
+            actual_epg_by_channel = dict(
+                Channel.objects.filter(id__in=expected_epg_by_channel)
+                .values_list("id", "epg_data_id")
+            )
+            changed_associations = [
+                {"channel_id": channel_id, "epg_data_id": expected_epg_id}
+                for channel_id, expected_epg_id in expected_epg_by_channel.items()
+                if actual_epg_by_channel.get(channel_id) == expected_epg_id
+            ]
+        else:
+            changed_associations = [
+                {"channel_id": channel.id, "epg_data_id": expected_epg_by_channel[channel.id]}
+                for channel in channels_to_bulk
+            ]
 
     parse_dispatched = _dispatch_program_parse_for_epg_assignments(changed_associations)
     if parse_dispatched:
@@ -463,7 +693,34 @@ def get_preferred_region_code():
         return None
 
 
-def _fuzzy_scan_core(chan_norm, rows, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT):
+def _identity_markers(name):
+    """Find generic identity variants (numbers/years and short uppercase regions)."""
+    if not name:
+        return set()
+    markers = {f"n:{token}" for token in re.findall(r"(?<!\w)\d+(?!\w)", name)}
+    technical = {"HD", "SD", "UHD", "FHD", "TV", "EPG", "IPTV", "DVB", "4K", "8K"}
+    markers.update(
+        f"r:{token.lower()}"
+        for token in re.findall(r"(?<!\w)[A-Z]{2,3}(?!\w)", name)
+        if token not in technical
+    )
+    return markers
+
+
+def _unattended_variant_compatible(channel_name, row):
+    channel_markers = _identity_markers(channel_name)
+    candidate_names = [row.get("name", ""), *(row.get("alternative_names") or [])]
+    # A candidate is eligible if one of its listed identities carries the same
+    # distinguishing markers. Exact aliases are resolved before this fuzzy path.
+    for candidate_name in candidate_names:
+        candidate_markers = _identity_markers(candidate_name)
+        if channel_markers == candidate_markers:
+            return True
+    return False
+
+
+def _fuzzy_scan_core(chan_norm, rows, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT,
+                     candidate_filter=None):
     """
     Single-pass fuzzy scan: track best match and top-K candidates.
     Rows must already include norm_name when scanning an in-memory catalog.
@@ -475,7 +732,9 @@ def _fuzzy_scan_core(chan_norm, rows, region_code=None, candidate_limit=ML_CANDI
     scanned = 0
 
     for row in rows:
-        if not row.get("norm_name"):
+        if not _row_norm_names(row):
+            continue
+        if candidate_filter is not None and not candidate_filter(row):
             continue
 
         scanned += 1
@@ -506,23 +765,26 @@ def _fuzzy_scan_core(chan_norm, rows, region_code=None, candidate_limit=ML_CANDI
     return best_score, best_epg, [(score, row) for score, _, _, row in top_candidates], scanned
 
 
-def fuzzy_scan_epg_list(chan_norm, epg_data, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT):
+def fuzzy_scan_epg_list(chan_norm, epg_data, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT,
+                        candidate_filter=None):
     """Fuzzy scan over a pre-built in-memory EPG catalog (bulk matching)."""
     logger.debug(f"Fuzzy matching '{chan_norm}' against EPG entries...")
-    return _fuzzy_scan_core(chan_norm, epg_data, region_code, candidate_limit)
+    return _fuzzy_scan_core(chan_norm, epg_data, region_code, candidate_limit, candidate_filter)
 
 
-def stream_fuzzy_epg_scan(chan_norm, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT):
+def stream_fuzzy_epg_scan(chan_norm, region_code=None, candidate_limit=ML_CANDIDATE_LIMIT,
+                          candidate_filter=None, channel_name=None):
     """Stream fuzzy scan over active EPG entries (single-channel matching)."""
-
-    def row_iterator():
-        for values_row in _active_epg_fuzzy_queryset().iterator(chunk_size=500):
-            row = _row_from_epg_values(values_row)
-            row['norm_name'] = normalize_name(row['name'])
-            yield row
+    epg_data, _tvg_id_index = build_epg_matching_catalog()
+    _exact_index, ambiguous_normalized_names = build_epg_name_matching_indexes(
+        epg_data, [channel_name if channel_name is not None else chan_norm]
+    )
+    if chan_norm in ambiguous_normalized_names:
+        logger.info("Skipping ambiguous normalized EPG name %r", chan_norm)
+        return 0, None, [], 0
 
     logger.debug(f"Fuzzy matching '{chan_norm}' against EPG entries...")
-    return _fuzzy_scan_core(chan_norm, row_iterator(), region_code, candidate_limit)
+    return _fuzzy_scan_core(chan_norm, epg_data, region_code, candidate_limit, candidate_filter)
 
 
 def _get_epg_match_thresholds(is_bulk_matching):
@@ -546,7 +808,7 @@ def _get_epg_match_thresholds(is_bulk_matching):
 
 
 def try_epg_name_match(chan, best_score, best_epg, top_candidates, is_bulk_matching,
-                       use_ml=True, ml_state=None):
+                       use_ml=True, ml_state=None, thresholds=None, use_fuzzy=True):
     """
     Apply fuzzy/ML thresholds to a channel's best fuzzy result.
     Returns the matched EPG row dict, or None.
@@ -554,7 +816,7 @@ def try_epg_name_match(chan, best_score, best_epg, top_candidates, is_bulk_match
     if not best_epg:
         return None
 
-    thresholds = _get_epg_match_thresholds(is_bulk_matching)
+    thresholds = thresholds or _get_epg_match_thresholds(is_bulk_matching)
     fuzzy_high = thresholds['FUZZY_HIGH_CONFIDENCE']
     fuzzy_skip_ml = thresholds['FUZZY_SKIP_ML']
     fuzzy_medium = thresholds['FUZZY_MEDIUM_CONFIDENCE']
@@ -562,14 +824,14 @@ def try_epg_name_match(chan, best_score, best_epg, top_candidates, is_bulk_match
     ml_last_resort = thresholds['ML_LAST_RESORT']
     fuzzy_last_resort_min = thresholds['FUZZY_LAST_RESORT_MIN']
 
-    if best_score >= fuzzy_high:
+    if use_fuzzy and best_score >= fuzzy_high:
         logger.info(
             f"Channel {chan['id']} '{chan['name']}' => matched tvg_id={best_epg['tvg_id']} "
             f"(score={best_score})"
         )
         return best_epg
 
-    if best_score >= fuzzy_skip_ml:
+    if use_fuzzy and best_score >= fuzzy_skip_ml:
         logger.info(
             f"Channel {chan['id']} '{chan['name']}' => matched tvg_id={best_epg['tvg_id']} "
             f"(fuzzy={best_score}, ML skipped)"
@@ -591,8 +853,10 @@ def try_epg_name_match(chan, best_score, best_epg, top_candidates, is_bulk_match
         if st_model:
             try:
                 logger.info("Validating fuzzy best match with ML model (single candidate)")
-                sims = _ml_cosine_similarities(st_model, util, chan["norm_chan"], [best_epg["norm_name"]])
-                top_value = sims[0] if sims else 0.0
+                sims = _ml_cosine_similarities(
+                    st_model, util, chan["norm_chan"], _row_norm_names(best_epg)
+                )
+                top_value = max(sims) if sims else 0.0
 
                 if top_value >= ml_high - 1e-9:
                     logger.info(
@@ -630,15 +894,22 @@ def try_epg_name_match(chan, best_score, best_epg, top_candidates, is_bulk_match
                     f"top {len(top_candidates)} fuzzy candidates (fuzzy={best_score})"
                 )
                 candidate_rows = [row for _, row in top_candidates]
+                names_by_candidate = [_row_norm_names(row) for row in candidate_rows]
+                candidate_names = [name for names in names_by_candidate for name in names]
                 sims = _ml_cosine_similarities(
                     st_model,
                     util,
                     chan["norm_chan"],
-                    [row["norm_name"] for row in candidate_rows],
+                    candidate_names,
                 )
-                top_index = max(range(len(sims)), key=lambda i: sims[i])
-                top_value = sims[top_index]
-                matched_epg = candidate_rows[top_index]
+                best_per_candidate = []
+                offset = 0
+                for row, names in zip(candidate_rows, names_by_candidate):
+                    name_scores = sims[offset:offset + len(names)]
+                    offset += len(names)
+                    if name_scores:
+                        best_per_candidate.append((max(name_scores), row))
+                top_value, matched_epg = max(best_per_candidate, key=lambda item: item[0])
 
                 if top_value >= ml_last_resort - 1e-9:
                     logger.info(
@@ -691,6 +962,7 @@ def match_channels_to_epg(
     use_ml=True,
     send_progress=True,
     epg_tvg_id_index=None,
+    match_profile=None,
 ):
     """
     Match channels to EPG rows using exact ID, fuzzy, and optional ML strategies.
@@ -706,8 +978,16 @@ def match_channels_to_epg(
         send_epg_matching_progress(total_channels, 0, stage="starting")
 
     is_bulk_matching = len(channels_data) > 1
+    profile = None
+    if match_profile:
+        profile = CoreSettings.get_epg_match_profile(match_profile)
+        use_ml = profile["ml_enabled"]
     ml_state = {}
     epg_by_tvg_id = epg_tvg_id_index if epg_tvg_id_index is not None else build_epg_tvg_id_index(epg_data)
+    epg_by_exact_name, ambiguous_normalized_names = build_epg_name_matching_indexes(
+        epg_data,
+        [chan.get('name') for chan in channels_data],
+    )
 
     if is_bulk_matching:
         logger.info(f"Using conservative thresholds for bulk matching ({total_channels} channels)")
@@ -759,12 +1039,47 @@ def match_channels_to_epg(
                 )
                 continue
 
+        exact_name_key = _exact_name_key(chan.get('name'))
+        if exact_name_key in epg_by_exact_name:
+            epg_row = epg_by_exact_name[exact_name_key]
+            if epg_row:
+                _record_epg_match(
+                    chan,
+                    epg_row['id'],
+                    epg_name=epg_row.get('name'),
+                    epg_tvg_id=epg_row.get('original_tvg_id') or epg_row.get('tvg_id'),
+                    match_method='exact name',
+                    channels_to_update=channels_to_update,
+                    matched_channels=matched_channels,
+                    unchanged_channels=unchanged_channels,
+                )
+            else:
+                logger.info(
+                    "Skipping ambiguous exact EPG name %r for channel %r",
+                    exact_name_key, chan.get('name'),
+                )
+            continue
+
+        if chan.get('norm_chan') in ambiguous_normalized_names:
+            logger.info(
+                "Skipping fuzzy EPG fallback for ambiguous normalized name %r",
+                chan.get('norm_chan'),
+            )
+            continue
+
         if not chan["norm_chan"]:
             logger.debug(f"Channel {chan['id']} '{chan['name']}' => empty after normalization, skipping")
             continue
 
+        variant_guard = match_profile == "automatic"
+        candidate_filter = (
+            (lambda row, name=chan.get("name", ""): _unattended_variant_compatible(name, row))
+            if variant_guard else None
+        )
+        if profile and not profile["fuzzy_enabled"] and not use_ml:
+            continue
         best_score, best_epg, top_candidates, _scanned = fuzzy_scan_epg_list(
-            chan["norm_chan"], epg_data, region_code
+            chan["norm_chan"], epg_data, region_code, candidate_filter=candidate_filter
         )
         if not best_epg:
             logger.debug(f"Channel {chan['id']} '{chan['name']}' => no EPG entries with valid norm_name found")
@@ -778,6 +1093,11 @@ def match_channels_to_epg(
             is_bulk_matching,
             use_ml=use_ml,
             ml_state=ml_state,
+            thresholds=(
+                {key.upper(): value for key, value in profile.items() if not key.endswith("_enabled")}
+                if profile else None
+            ),
+            use_fuzzy=profile["fuzzy_enabled"] if profile else True,
         )
         if matched_epg:
             _record_epg_match(
@@ -852,9 +1172,21 @@ def run_single_channel_epg_match(channel_id):
                     f"gracenote_id={channel_data['gracenote_id']}"
                 )
 
-        if not matched_epg_row and channel_data["norm_chan"]:
+        exact_name_ambiguous = False
+        if not matched_epg_row:
+            exact_name_found, matched_epg_row = lookup_epg_by_exact_name(channel_data['name'])
+            exact_name_ambiguous = exact_name_found and matched_epg_row is None
+            if matched_epg_row:
+                match_via = 'exact name'
+                logger.info(
+                    f"Channel {channel.id} '{channel.name}' => EPG found by exact primary/alternative name"
+                )
+
+        if not matched_epg_row and not exact_name_ambiguous and channel_data["norm_chan"]:
+            profile = CoreSettings.get_epg_match_profile("manual_individual")
             best_score, best_epg, top_candidates, scanned = stream_fuzzy_epg_scan(
-                channel_data["norm_chan"], region_code
+                channel_data["norm_chan"], region_code,
+                channel_name=channel_data["name"],
             )
             logger.info(
                 f"Matching single channel '{channel.name}' against {scanned} EPG entries"
@@ -870,7 +1202,9 @@ def run_single_channel_epg_match(channel_id):
                     best_epg,
                     top_candidates,
                     is_bulk_matching=False,
-                    use_ml=True,
+                    use_ml=profile["ml_enabled"],
+                    thresholds={key.upper(): value for key, value in profile.items() if not key.endswith("_enabled")},
+                    use_fuzzy=profile["fuzzy_enabled"],
                 )
                 if matched_epg_row:
                     match_via = matched_epg_row["tvg_id"]

@@ -175,6 +175,13 @@ class CoreSettingsSerializer(serializers.ModelSerializer):
                     {"value": {"m3u_hash_key": [message]}}
                 )
             attrs["value"] = {**value, "m3u_hash_key": ",".join(keys)}
+        if key == EPG_SETTINGS_KEY and isinstance(attrs.get("value"), dict):
+            from core.epg_match_profiles import validate_profile_settings
+
+            try:
+                validate_profile_settings(attrs["value"])
+            except ValueError as exc:
+                raise serializers.ValidationError({"value": str(exc)}) from exc
         return attrs
 
     def create(self, validated_data):

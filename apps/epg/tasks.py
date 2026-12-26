@@ -72,6 +72,7 @@ from core.utils import (
 
 logger = logging.getLogger(__name__)
 
+
 _EPG_SOURCE_FILE_LOCK = 'epg_source_file'
 _EPG_REFRESH_DEFER_SECONDS = 15
 _EPG_TVG_PARSE_DEFER_SECONDS = 5
@@ -649,6 +650,19 @@ def _refresh_epg_data_impl(source_id, force=False, _file_defer_retry=0):
         finally:
             file_lock_renewer.stop()
             release_task_lock(_EPG_SOURCE_FILE_LOCK, source.id)
+
+        # Run the existing channel matcher only after the complete XMLTV
+        # import committed its catalogue, programmes and identity signatures.
+        # This is deliberately outside the source-file lock. Queue failures
+        # must not turn a successful import into a failed refresh.
+        try:
+            from apps.channels.tasks import request_epg_match_after_xmltv_refresh
+
+            request_epg_match_after_xmltv_refresh()
+        except Exception:
+            logger.exception(
+                "XMLTV import succeeded, but post-import EPG matching could not be queued"
+            )
 
         # Index build runs after the file lock is released so it does not
         # compete with download/parse for the same XML on disk.
@@ -1371,7 +1385,6 @@ def parse_channels_only(source):
 
     process = None
     should_log_memory = False
-
     try:
         # Check if the file exists
         if not os.path.exists(file_path):
@@ -1510,24 +1523,37 @@ def parse_channels_only(source):
                     if tvg_id:
                         scanned_tvg_ids.add(tvg_id)
                         display_name = None
+                        alternative_names = []
+                        seen_display_names = set()
                         icon_url = None
                         for child in elem:
-                            if display_name is None and child.tag == 'display-name' and child.text:
-                                display_name = child.text.strip()
+                            if child.tag == 'display-name' and child.text:
+                                candidate_name = child.text.strip()
+                                if candidate_name:
+                                    candidate_name = truncate_with_warning(
+                                        candidate_name,
+                                        max_length=name_max_length,
+                                        label="EPG display name",
+                                    )
+                                    name_key = candidate_name.casefold()
+                                    if name_key in seen_display_names:
+                                        continue
+                                    seen_display_names.add(name_key)
+                                    if display_name is None:
+                                        display_name = candidate_name
+                                    else:
+                                        alternative_names.append(candidate_name)
                             elif child.tag == 'icon':
                                 raw_icon_url = child.get('src', '').strip()
-                                icon_url = validate_icon_url_fast(raw_icon_url, icon_url_max_length)
-                            if display_name and icon_url:
-                                break  # No need to continue if we have both
+                                if not icon_url:
+                                    icon_url = validate_icon_url_fast(raw_icon_url, icon_url_max_length)
 
                         if not display_name:
-                            display_name = tvg_id
-
-                        display_name = truncate_with_warning(
-                            display_name,
-                            max_length=name_max_length,
-                            label="EPG display name",
-                        )
+                            display_name = truncate_with_warning(
+                                tvg_id,
+                                max_length=name_max_length,
+                                label="EPG display name",
+                            )
 
                         # Use lazy loading approach to reduce memory usage
                         if tvg_id in existing_tvg_ids:
@@ -1542,6 +1568,7 @@ def parse_channels_only(source):
                                     epgs_to_create.append(EPGData(
                                         tvg_id=tvg_id,
                                         name=display_name,
+                                        alternative_names=alternative_names,
                                         icon_url=icon_url,
                                         epg_source=source,
                                     ))
@@ -1554,6 +1581,9 @@ def parse_channels_only(source):
                             needs_update = False
                             if epg_obj.name != display_name:
                                 epg_obj.name = display_name
+                                needs_update = True
+                            if epg_obj.alternative_names != alternative_names:
+                                epg_obj.alternative_names = alternative_names
                                 needs_update = True
                             if epg_obj.icon_url != icon_url:
                                 epg_obj.icon_url = icon_url
@@ -1570,6 +1600,7 @@ def parse_channels_only(source):
                             epgs_to_create.append(EPGData(
                                 tvg_id=tvg_id,
                                 name=display_name,
+                                alternative_names=alternative_names,
                                 icon_url=icon_url,
                                 epg_source=source,
                             ))
@@ -1593,7 +1624,7 @@ def parse_channels_only(source):
                         logger.info(f"[parse_channels_only] Bulk updating {len(epgs_to_update)} EPG entries")
                         if process:
                             logger.info(f"[parse_channels_only] Memory before bulk_update: {process.memory_info().rss / 1024 / 1024:.2f} MB")
-                        EPGData.objects.bulk_update(epgs_to_update, ["name", "icon_url"])
+                        EPGData.objects.bulk_update(epgs_to_update, ["name", "alternative_names", "icon_url"])
                         if process:
                             logger.info(f"[parse_channels_only] Memory after bulk_update: {process.memory_info().rss / 1024 / 1024:.2f} MB")
                         epgs_to_update = []
@@ -1696,7 +1727,7 @@ def parse_channels_only(source):
             logger.debug(f"[parse_channels_only] Created final batch of {len(epgs_to_create)} EPG entries")
 
         if epgs_to_update:
-            EPGData.objects.bulk_update(epgs_to_update, ["name", "icon_url"])
+            EPGData.objects.bulk_update(epgs_to_update, ["name", "alternative_names", "icon_url"])
             logger.debug(f"[parse_channels_only] Updated final batch of {len(epgs_to_update)} EPG entries")
 
         # Clean up stale EPGData: entries that existed before the scan but weren't seen, and aren't mapped to any channel.
@@ -2509,15 +2540,13 @@ def _swap_parsed_epg_programs(mapped_epg_ids, epg_source, programs_to_create, ba
 
 def parse_programs_for_source(epg_source, tvg_id=None):
     """
-    Parse programs for all MAPPED channels from an EPG source in a single pass.
+    Parse mapped programmes and compact signatures for every XMLTV channel.
 
-    This is an optimized version that:
-    1. Only processes EPG entries that are actually mapped to channels
-    2. Parses the XML file ONCE instead of once per channel
-    3. Skips programmes for unmapped channels entirely during parsing
+    The source is read once. Programme rows are retained only for EPG entries
+    mapped to channels; unmapped entries contribute compact identity signatures.
 
-    This dramatically improves performance when an EPG source has many channels
-    but only a fraction are mapped.
+    The signature path retains no programme text and enables conservative
+    matching without storing complete schedules for every guide entry.
     """
     # Send initial programs parsing notification
     send_epg_update(epg_source.id, "parsing_programs", 0)
@@ -2525,6 +2554,7 @@ def parse_programs_for_source(epg_source, tvg_id=None):
     process = None
     initial_memory = 0
     source_file = None
+    signature_observed_at = timezone.now()
 
     # Add memory tracking only in trace mode or higher
     try:
@@ -2548,27 +2578,26 @@ def parse_programs_for_source(epg_source, tvg_id=None):
         # (Channel.epg_data or ChannelOverride.epg_data).
         mapped_epg_ids = _epg_ids_mapped_to_channels(epg_source)
 
-        if not mapped_epg_ids:
-            total_epg_count = EPGData.objects.filter(epg_source=epg_source).count()
-            logger.info(f"No channels mapped to any EPG entries from source: {epg_source.name} "
-                       f"(source has {total_epg_count} EPG entries, 0 mapped)")
-            # Update status - this is not an error, just no mapped entries
-            epg_source.status = 'success'
-            epg_source.last_message = f"No channels mapped to this EPG source ({total_epg_count} entries available)"
-            epg_source.save(update_fields=['status', 'last_message'])
-            send_epg_update(epg_source.id, "parsing_programs", 100, status="success")
-            return True
-
         # Get the mapped EPG entries with their tvg_ids
         mapped_epgs = EPGData.objects.filter(id__in=mapped_epg_ids).values('id', 'tvg_id')
         tvg_id_to_epg_id = {epg['tvg_id']: epg['id'] for epg in mapped_epgs if epg['tvg_id']}
         mapped_tvg_ids = set(tvg_id_to_epg_id.keys())
 
+        # All source rows are indexed once so the same XMLTV programme pass can
+        # collect compact signatures for unmapped EPG rows too.
+        source_epgs = list(
+            EPGData.objects.filter(epg_source=epg_source)
+            .exclude(tvg_id__isnull=True)
+            .exclude(tvg_id='')
+            .values('id', 'tvg_id')
+        )
+        source_epg_id_by_tvg_id = {row['tvg_id']: row['id'] for row in source_epgs}
+
         total_epg_count = EPGData.objects.filter(epg_source=epg_source).count()
         mapped_count = len(mapped_tvg_ids)
 
         logger.info(f"Parsing programs for {mapped_count} MAPPED channels from source: {epg_source.name} "
-                   f"(skipping {total_epg_count - mapped_count} unmapped EPG entries)")
+                   f"(collecting compact signatures for all {len(source_epg_id_by_tvg_id)} XMLTV channels)")
 
         title_max_length = ProgramData._meta.get_field('title').max_length
 
@@ -2633,12 +2662,21 @@ def parse_programs_for_source(epg_source, tvg_id=None):
         staging_prepared = False
         use_staging = False
         programs_accumulator = []
+        signature_accumulators = {}
+        signature_rows = []
+        signature_cutoff = signature_observed_at - timedelta(days=14)
+        signature_future_limit = signature_observed_at + timedelta(days=14)
+        signature_schedule_ranges = {}
+        add_programme_to_signature = None
+        if epg_source.source_type == 'xmltv':
+            from apps.epg.identity import add_programme_to_signature
 
         send_epg_update(epg_source.id, "parsing_programs", 10, message="Parsing programs...")
 
         try:
-            staging_prepared = _prepare_epg_program_staging_table()
-            use_staging = staging_prepared
+            if mapped_epg_ids:
+                staging_prepared = _prepare_epg_program_staging_table()
+                use_staging = staging_prepared
 
             logger.debug(f"Opening file for streaming parse: {file_path}")
             source_file = _open_xmltv_file(file_path)
@@ -2654,7 +2692,7 @@ def parse_programs_for_source(epg_source, tvg_id=None):
                 for _, elem in program_parser:
                     channel_id = (elem.get('channel') or '').strip()
 
-                    if channel_id not in mapped_tvg_ids:
+                    if channel_id not in source_epg_id_by_tvg_id:
                         skipped_programs += 1
                         clear_element(elem)
                         continue
@@ -2676,6 +2714,30 @@ def parse_programs_for_source(epg_source, tvg_id=None):
 
                         if not title:
                             title = 'No Title'
+
+                        if epg_source.source_type == 'xmltv' and title.strip():
+                            if signature_cutoff <= start_time < signature_future_limit:
+                                epg_signature_id = source_epg_id_by_tvg_id[channel_id]
+                                added = add_programme_to_signature(
+                                    signature_accumulators,
+                                    epg_signature_id,
+                                    start_time,
+                                    end_time,
+                                    title,
+                                )
+                                if added:
+                                    first_start, last_end = signature_schedule_ranges.get(
+                                        epg_signature_id, (start_time, end_time)
+                                    )
+                                    signature_schedule_ranges[epg_signature_id] = (
+                                        min(first_start, start_time),
+                                        max(last_end, end_time),
+                                    )
+
+                        if channel_id not in mapped_tvg_ids:
+                            skipped_programs += 1
+                            clear_element(elem)
+                            continue
 
                         custom_props = extract_custom_properties(elem)
                         custom_properties_json = custom_props if custom_props else None
@@ -2754,7 +2816,9 @@ def parse_programs_for_source(epg_source, tvg_id=None):
 
             try:
                 send_epg_update(epg_source.id, "parsing_programs", 90, message="Updating database...")
-                if use_staging:
+                if not mapped_epg_ids:
+                    pass
+                elif use_staging:
                     with transaction.atomic():
                         deleted_count = _swap_staged_epg_programs(
                             mapped_epg_ids, epg_source, batch_size=swap_batch_size
@@ -2820,6 +2884,23 @@ def parse_programs_for_source(epg_source, tvg_id=None):
                     pass
             gc.collect()
 
+        if epg_source.source_type == 'xmltv':
+            from apps.epg.identity import (
+                ensure_covered_signature_windows,
+                finalize_programme_signatures,
+                persist_programme_signatures,
+            )
+
+            for epg_id, (first_start, last_end) in signature_schedule_ranges.items():
+                ensure_covered_signature_windows(
+                    signature_accumulators, epg_id, first_start, last_end,
+                )
+
+            signature_rows = finalize_programme_signatures(signature_accumulators)
+            persist_programme_signatures(
+                epg_source.id, signature_rows, observed_at=signature_observed_at,
+            )
+
         # Count channels that actually got programs
         channels_with_programs = sum(1 for count in programs_by_channel.values() if count > 0)
 
@@ -2879,6 +2960,8 @@ def parse_programs_for_source(epg_source, tvg_id=None):
         # Explicitly release any remaining large data structures
         programs_batch = None
         programs_by_channel = None
+        signature_accumulators = None
+        signature_rows = None
         mapped_epg_ids = None
         mapped_tvg_ids = None
         tvg_id_to_epg_id = None
